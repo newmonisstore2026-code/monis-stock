@@ -1,11 +1,12 @@
 // New Monis Stock - service worker: lets the app open with no internet.
 // Change VERSION whenever you upload new app files.
-const VERSION = "nm-stock-v2.1.0";
+const VERSION = "nm-stock-v2.2.0";
 const SHELL = ["./", "./index.html", "./styles.css", "./app.js", "./config.js", "./code128.js",
   "./manifest.webmanifest", "./icon-192.png", "./icon-512.png"];
 
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  self.skipWaiting();
+  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: "reload" })))));
 });
 
 self.addEventListener("activate", (e) => {
@@ -29,7 +30,7 @@ self.addEventListener("fetch", (e) => {
       const network = fetch(req)
         .then((res) => { if (res && res.ok) cache.put(key, res.clone()); return res; })
         .catch(() => null);
-      if (cached) { e.waitUntil(network); return cached; }
+      if (cached) return cached;
       const res = await network;
       return res || new Response("Offline", { status: 503, headers: { "Content-Type": "text/plain" } });
     })

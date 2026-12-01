@@ -33,16 +33,22 @@ const LOC = {
   PRODUCTION: ["Production Store (Main Store)", "නිෂ්පාදන ගබඩාව (ප්‍රධාන ගබඩාව)"],
   MINI: ["Mini Store", "කුඩා ගබඩාව"],
   SHOP: ["Shop", "සාප්පුව"],
+  TRANSIT: ["In transit to Shop", "සාප්පුවට යමින්"],
+  LOSS: ["Written off", "අලාභ ලෙස සටහන් කළ"],
 };
 const MOVES = {
   PRODUCTION: { title: ["Production intake", "නිෂ්පාදන ඇතුළත් කිරීම"], from: "BAKERY", to: "PRODUCTION",
-                qty: ["Finished pieces received", "ලැබුණු නිමි කෑලි ගණන"], role: "STOREKEEPER" },
+                qty: ["Finished pieces received", "ලැබුණු නිමි කෑලි ගණන"], roles: ["STOREKEEPER"] },
   TRANSFER:   { title: ["Send to Mini Store", "කුඩා ගබඩාවට යැවීම"], from: "PRODUCTION", to: "MINI",
-                qty: ["Quantity sent", "යවන ප්‍රමාණය"], role: "STOREKEEPER" },
+                qty: ["Quantity sent", "යවන ප්‍රමාණය"], roles: ["STOREKEEPER"] },
   COLLECTION: { title: ["Collect for Shop", "සාප්පුවට ලබා ගැනීම"], from: "MINI", to: "SHOP",
-                qty: ["Quantity physically collected", "ගණන් කර ගත් සැබෑ ප්‍රමාණය"], role: "MANAGER", note: true },
+                qty: ["Quantity physically collected", "ගණන් කර ගත් සැබෑ ප්‍රමාණය"], roles: ["MANAGER"], note: true },
+  DISPATCH:   { title: ["Send directly to Shop", "කෙලින්ම සාප්පුවට යැවීම"], from: "PRODUCTION", to: "TRANSIT",
+                qty: ["Quantity sent", "යවන ප්‍රමාණය"], roles: ["STOREKEEPER", "MANAGER"] },
+  RECEIPT:    { title: ["Receive at Shop", "සාප්පුවට භාරගැනීම"], from: "TRANSIT", to: "SHOP", roles: ["MANAGER", "CASHIER"] },
+  ADJUST:     { title: ["Admin adjustment", "පරිපාලක සංශෝධනය"], from: "TRANSIT", to: "PRODUCTION", roles: [] },
 };
-const ROLE = { PENDING: ["Waiting for approval", "අනුමැතිය බලාපොරොත්තුවෙන්"], STOREKEEPER: ["Storekeeper", "ගබඩා භාරකරු"],
+const ROLE = { PENDING: ["Waiting for approval", "අනුමැතිය බලාපොරොත්තුවෙන්"], STOREKEEPER: ["Storekeeper", "ගබඩා භාරකරු"], CASHIER: ["Cashier", "මුදල් අයකැමි"],
                MANAGER: ["Manager", "කළමනාකරු"], ADMIN: ["Owner / Admin", "හිමිකරු / පරිපාලක"] };
 const STATUS = {
   pending:   ["Pending – will sync", "සමමුහුර්ත වීමට ඇත"],
@@ -139,7 +145,8 @@ async function rpc(fn, p = {}) {
     const m = (data && (data.message || data.msg)) || "Server error " + res.status;
     if (res.status >= 500) throw new NetError(m);
     if (/^NOT_SIGNED_IN/.test(m)) throw new AuthError("Please sign in again");
-    throw new ApiError(m.replace(/^[A-Z_]+: /, ""), res.status);
+    const err = new ApiError(m.replace(/^[A-Z_]+: /, ""), res.status); const cm = /^([A-Z_]+): /.exec(m); err.code = cm && cm[1];
+    throw err;
   }
   return data;
 }
@@ -166,7 +173,7 @@ function projectedBalances() {
     if (e.status !== "pending") continue;
     const { from, to } = effect(e);
     for (const it of e.items) {
-      const k = String(it.product_id); b[k] = b[k] || { PRODUCTION: 0, MINI: 0, SHOP: 0 };
+      const k = String(it.product_id); b[k] = b[k] || { PRODUCTION: 0, MINI: 0, SHOP: 0, TRANSIT: 0 };
       if (from) b[k][from] -= it.qty; b[k][to] += it.qty;
     }
   }
@@ -188,10 +195,12 @@ async function syncEntry(e) {
   let r;
   try {
     r = await rpc("post_movement", { request_id: e.rid, type: e.type, note: e.note, saved_at: e.saved_at,
-      offline: !!e.offline, items: e.items.map((i) => ({ product_id: i.product_id, qty: i.qty })) });
+      offline: !!e.offline, bill_no: e.bill_no, received_by: e.received_by,
+      items: e.items.map((i) => ({ product_id: i.product_id, qty: i.qty })) });
   } catch (err) {
     if (err.network) { e.offline = true; e.message = "Waiting for internet"; return "net"; }
     if (err.auth) { S.needSignIn = true; e.message = "Sign in again to sync"; return "auth"; }
+    if (err.code === "WAIT") { e.message = err.message; return "wait"; }
     e.status = "attention"; e.message = err.message; return "done";
   }
   if (r.status === "REJECTED") {
@@ -205,7 +214,7 @@ async function syncEntry(e) {
     // apply to cached balances at once, so the screen is right before the next refresh
     const bal = (S.boot && S.boot.balances) || {}; const { from, to } = effect(e);
     if (!r.duplicate) for (const it of r.movement.items) {
-      const k = String(it.product_id); bal[k] = bal[k] || { PRODUCTION: 0, MINI: 0, SHOP: 0 };
+      const k = String(it.product_id); bal[k] = bal[k] || { PRODUCTION: 0, MINI: 0, SHOP: 0, TRANSIT: 0 };
       if (from) bal[k][from] -= it.qty; bal[k][to] += it.qty;
     }
   } else if (r.status === "REVIEW") {
@@ -336,7 +345,8 @@ function route() {
   const [a, b] = (location.hash.slice(1) || "home").split("-");
   onDataChanged = () => { renderNet(); };
   if (navigator.onLine) setTimeout(syncAll, 0); // fresh balances from the server whenever a screen opens
-  if (a === "move" && MOVES[b]) return viewMove(b);
+  if (a === "move" && MOVES[b] && b !== "RECEIPT" && b !== "ADJUST") return viewMove(b);
+  if (a === "receive" && ["MANAGER", "CASHIER"].includes(u.role)) return viewReceive();
   if (a === "entries") return viewEntries();
   if (a === "additem" && (u.role === "STOREKEEPER" || u.role === "ADMIN")) return viewAddItem();
   if (a === "admin" && u.role === "ADMIN") return viewAdmin(b || "report");
@@ -355,7 +365,7 @@ function viewPending() {
 
 // ================================================================ home
 function balancesTable() {
-  const b = projectedBalances(); const locs = ["PRODUCTION", "MINI", "SHOP"];
+  const b = projectedBalances(); const locs = ["PRODUCTION", "MINI", "SHOP", "TRANSIT"];
   return `<div class="scroll"><table>
     <tr><th>Product / භාණ්ඩය</th>${locs.map((l) => `<th class="n">${esc(LOC[l][0])}<span class="si">${esc(LOC[l][1])}</span></th>`).join("")}</tr>
     ${products().map((p) => `<tr><td>${pname(p)}<div class="small muted">${esc(p.barcode)}</div></td>
@@ -366,8 +376,10 @@ function balancesTable() {
 function viewHome() {
   const u = me(); const actions = [];
   if (u.role === "STOREKEEPER") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#move-TRANSFER", MOVES.TRANSFER.title],
-                                             ["#additem", ["Add new item", "අලුත් භාණ්ඩයක් එක් කරන්න"]]);
-  if (u.role === "MANAGER") actions.push(["#move-COLLECTION", MOVES.COLLECTION.title]);
+                                             ["#move-DISPATCH", MOVES.DISPATCH.title], ["#additem", ["Add new item", "අලුත් භාණ්ඩයක් එක් කරන්න"]]);
+  if (u.role === "MANAGER") actions.push(["#move-COLLECTION", MOVES.COLLECTION.title], ["#move-DISPATCH", MOVES.DISPATCH.title],
+                                         ["#receive", MOVES.RECEIPT.title]);
+  if (u.role === "CASHIER") actions.push(["#receive", MOVES.RECEIPT.title]);
   if (u.role === "ADMIN") actions.push(["#admin-report", ["Reports", "වාර්තා"]], ["#admin-staff", ["Staff sign-ins", "කාර්ය මණ්ඩලය"]],
                                        ["#admin-products", ["Products & barcodes", "භාණ්ඩ සහ බාර්කෝඩ්"]]);
   const draw = () => {
@@ -454,7 +466,7 @@ function wireScanner(onCode) {
 // ================================================================ stock movement screen
 function viewMove(type) {
   const M = MOVES[type];
-  if (me().role !== M.role) { $app.innerHTML = `<p class="err">Not allowed for your role.</p>`; return; }
+  if (!M.roles.includes(me().role)) { $app.innerHTML = `<p class="err">Not allowed for your role.</p>`; return; }
   const st = { lines: [], confirming: false, saving: false };
   $app.innerHTML = `
     <a href="#home"><button class="secondary">← Back / ආපසු</button></a>
@@ -545,10 +557,10 @@ function viewMove(type) {
         ${note ? `<br>Note: ${esc(note)}` : ""}</div>`;
       btn.textContent = "Confirm & save / තහවුරු කර සුරකින්න"; return;
     }
-    if (st.saving) return; st.saving = true; btn.disabled = true;
+    if (st.saving) return; st.saving = true; S.busy = true; btn.disabled = true;
     // 1) keep it on the phone first - nothing is lost if the app closes now
     const now = new Date();
-    let entry = { rid: uuid(), type, note, saved_at: now.toISOString(), saved_lk: lkTime(now),
+    let entry = { rid: uuid(), type, note, saved_at: now.toISOString(), saved_lk: lkTime(now), bill_no: type === "DISPATCH" ? genBill() : undefined,
       user_id: session().user_id, user_name: me().full_name, offline: !navigator.onLine, status: "pending",
       items: st.lines.reduce((acc, l) => { const x = acc.find((a) => a.product_id === l.product.id);
         if (x) x.qty += l.qty; else acc.push({ product_id: l.product.id, barcode: l.product.barcode, name_en: l.product.name_en, name_si: l.product.name_si, qty: l.qty });
@@ -558,13 +570,14 @@ function viewMove(type) {
     // 2) try to send it now (through the single sync queue)
     if (navigator.onLine) await syncAll();
     entry = S.queue.find((x) => x.rid === entry.rid) || entry;
-    st.saving = false; renderNet(); drawSrc();
+    st.saving = false; S.busy = false; renderNet(); drawSrc();
     const msg = { pending: ["Saved on phone – will sync when online", "info"], synced: ["Saved ✓ / සුරැකිණි", "ok"],
                   attention: [entry.message, "bad"], review: [entry.message, "bad"] }[entry.status];
     toast(msg[0], msg[1], 6000);
     const r = document.createElement("div"); r.innerHTML = `<h2>Last entry<span class="si">අවසන් සටහන</span></h2>${entryCard(entry)}`;
     const old = document.getElementById("lastEntry"); if (old) old.remove(); r.id = "lastEntry"; $app.appendChild(r);
     wireEntryActions(r); r.scrollIntoView({ behavior: "smooth" });
+    if (type === "DISPATCH" && entry.status !== "attention") toast(`Delivery note ${entry.bill_no} – tap "Print delivery note"`, "ok", 6000);
   };
 }
 
@@ -634,18 +647,23 @@ function entryCard(e) {
       <span style="text-align:right"><span class="st ${e.status}">${esc(STATUS[e.status][0])}</span></span></div>
     <div class="small muted">${esc(STATUS[e.status][1])}</div>
     <div style="margin-top:6px">${esc(LOC[t.from][0])} → <b>${esc(LOC[t.to][0])}</b></div>
-    ${(m ? m.items : e.items).map((i) => `<div style="display:flex;justify-content:space-between"><span>${esc(i.name_si)} / ${esc(i.name_en)}</span><b>${i.qty}</b></div>`).join("")}
+    ${e.bill_no ? `<div style="margin-top:4px">🧾 Delivery note <b>${esc(e.bill_no)}</b></div>` : ""}
+    ${(m ? m.items : e.items).map((i) => `<div style="display:flex;justify-content:space-between"><span>${esc(i.name_si)} / ${esc(i.name_en)}</span><b>${i.qty}${i.sent != null ? ` <span class="small muted">of ${i.sent} sent</span>` : ""}</b></div>`).join("")}
+    ${e.received_by ? `<div class="small">✍ Received by <b>${esc(e.received_by)}</b></div>` : ""}
     <div class="small" style="margin-top:6px">👤 <b>${esc(e.user_name)}</b><br>🕒 Saved ${esc(e.saved_lk)} <span class="muted">Sri Lanka time</span>
       ${m && m.received_at_lk && e.offline ? `<br>☁ Reached server ${esc(m.received_at_lk)}` : ""}
       ${e.note ? `<br>📝 ${esc(e.note)}` : ""}${m ? `<br><span class="muted">Server record #${m.id}</span>` : ""}</div>
     ${e.message ? `<p class="${e.status === "synced" ? "small muted" : "err"}">${esc(e.message)}</p>` : ""}
-    ${e.status === "attention" ? `<div class="row"><button class="secondary" data-act="edit">Fix quantity</button><button class="danger" data-act="discard">Discard</button></div>` : ""}
+    ${e.type === "DISPATCH" && e.status !== "attention" ? `<button class="block secondary" data-act="print">🖨 Print delivery note / PDF</button>` : ""}
+    ${e.status === "attention" && e.type !== "RECEIPT" ? `<div class="row"><button class="secondary" data-act="edit">Fix quantity</button><button class="danger" data-act="discard">Discard</button></div>` : ""}
+    ${e.status === "attention" && e.type === "RECEIPT" ? `<button class="danger block" data-act="discard">Remove from this phone</button>` : ""}
     ${e.status === "pending" && e.user_id !== (session() || {}).user_id ? `<p class="small err">Waiting for ${esc(e.user_name)} to sign in on this phone.</p>` : ""}
   </div>`;
 }
 function wireEntryActions(root) {
   root.querySelectorAll("[data-act]").forEach((b) => (b.onclick = () => {
     const rid = b.closest("[data-rid]").dataset.rid; const e = S.queue.find((x) => x.rid === rid); if (!e) return;
+    if (b.dataset.act === "print") { printDeliveryNote(noteFromEntry(e)); return; }
     if (b.dataset.act === "discard") {
       S.queue = S.queue.filter((x) => x.rid !== rid); saveQueue(); toast("Discarded – nothing was posted", "info"); route();
     } else { // fix quantities to what is available, then retry (same entry ID - still counted once)
@@ -685,7 +703,120 @@ function viewEntries() {
   draw();
 }
 
+// ================================================================ delivery note (print / PDF)
+function genBill() {
+  const d = lkTime(Date.now()); const A = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  const r = crypto.getRandomValues(new Uint8Array(4));
+  return "DN" + d.slice(2, 4) + d.slice(5, 7) + d.slice(8, 10) + "-" + Array.from(r, (x) => A[x % A.length]).join("");
+}
+const noteFromEntry = (e) => ({ bill_no: e.bill_no, saved_lk: e.saved_lk, user_name: e.user_name, note: e.note, items: e.items, synced: e.status === "synced" });
+const noteFromServer = (m) => ({ bill_no: m.bill_no, saved_lk: m.saved_at_lk, user_name: m.user_name, note: m.note, items: m.items, synced: true });
+function printDeliveryNote(n) {
+  const total = n.items.reduce((a, i) => a + i.qty, 0);
+  let el = document.getElementById("printArea"); if (!el) { el = document.createElement("div"); el.id = "printArea"; document.body.appendChild(el); }
+  el.innerHTML = `<div class="dn">
+    <div class="dn-head"><div><b class="dn-co">New Monis Bakery &amp; Restaurant (Pvt) Ltd</b><br>
+      <span class="dn-title">DELIVERY NOTE / බෙදාහැරීමේ පත්‍රිකාව</span><br>Production Store → Shop (direct)<br>නිෂ්පාදන ගබඩාව → සාප්පුව</div>
+      <div class="dn-bill">${code128svg(n.bill_no)}<div><b>${esc(n.bill_no)}</b></div></div></div>
+    <table class="dn-meta"><tr><td>Bill No / බිල් අංකය</td><td><b>${esc(n.bill_no)}</b></td></tr>
+      <tr><td>Date &amp; time / දිනය සහ වේලාව</td><td><b>${esc(n.saved_lk)}</b> (Sri Lanka)</td></tr>
+      ${n.note ? `<tr><td>Note / සටහන</td><td>${esc(n.note)}</td></tr>` : ""}</table>
+    <table class="dn-items"><tr><th>#</th><th>Item / භාණ්ඩය</th><th>Barcode</th><th class="n">Qty sent<br>යැවූ</th><th class="n">Qty received<br>ලැබුණු</th></tr>
+      ${n.items.map((i, k) => `<tr><td>${k + 1}</td><td>${esc(i.name_si)}<br>${esc(i.name_en)}</td><td>${esc(i.barcode || "")}</td><td class="n"><b>${i.qty}</b></td><td class="n"></td></tr>`).join("")}
+      <tr><td></td><td><b>Total pieces / මුළු කෑලි</b></td><td></td><td class="n"><b>${total}</b></td><td></td></tr></table>
+    <table class="dn-sign"><tr><td><b>Sent by / යැවූයේ</b><br>${esc(n.user_name)}<br><br>Signature: ______________________<br>Date/time: ${esc(n.saved_lk)}</td>
+      <td><b>Received by / භාරගත්තේ</b><br>Name: ______________________<br><br>Signature: ______________________<br>Date/time: ______________________</td></tr></table>
+    <p class="dn-foot">Shop: in the New Monis app tap "Receive at Shop", scan this barcode, count each item and save.${n.synced ? "" : " (Saved on the sender's phone – will sync to the server.)"}</p></div>`;
+  document.body.classList.add("print-note");
+  const done = () => document.body.classList.remove("print-note");
+  window.addEventListener("afterprint", done, { once: true }); setTimeout(done, 60000);
+  try { window.print(); } catch (_) { toast("Printing is not available here", "bad"); done(); }
+}
+
+// ================================================================ Shop receives a delivery note
+function viewReceive() {
+  S.dirty = false;
+  $app.innerHTML = `<a href="#home"><button class="secondary">← Back / ආපසු</button></a>
+    <h1>${bi(MOVES.RECEIPT.title)}</h1>
+    <p class="muted">Scan the barcode on the delivery note, count each item, then save.<br><span class="small">බෙදාහැරීමේ පත්‍රිකාවේ බාර්කෝඩ් එක ස්කෑන් කර, එක් එක් භාණ්ඩය ගණන් කර සුරකින්න.</span></p>
+    <div class="card">${scannerHtml().replace("Scan barcode / බාර්කෝඩ් ස්කෑන් කරන්න", "Scan delivery note / බිල්පත ස්කෑන් කරන්න").replace("or type / Bluetooth scanner", "or type bill no. (DN…)")}</div>
+    <div id="dnBox"></div>`;
+  const box = document.getElementById("dnBox");
+  async function onCode(code) {
+    const bill = String(code).trim().toUpperCase();
+    box.innerHTML = `<p class="muted">Looking up ${esc(bill)}…</p>`;
+    let d = null, err = null;
+    if (navigator.onLine) { try { d = await rpc("lookup_dispatch", { bill_no: bill }); } catch (e) { if (!e.network) err = e.message; } }
+    if (!d) d = ((S.boot && S.boot.open_dispatches) || []).find((x) => x.bill_no === bill) || null;
+    if (!d) { box.innerHTML = `<p class="err">${esc(err || "Delivery note " + bill + " not found.")}<br>If it was made without internet, ask the sender to open the app while online, then scan again.</p>`; return; }
+    if (d.status === "CANCELLED") { box.innerHTML = `<p class="err">Delivery note ${esc(bill)} was cancelled by the Admin.</p>`; return; }
+    if (d.receipt) { box.innerHTML = `<p class="err">Already received by ${esc(d.receipt.received_by_name)} at ${esc(d.receipt.saved_at_lk)}.</p>`; return; }
+    if (S.queue.some((e) => e.type === "RECEIPT" && e.bill_no === bill && e.status !== "attention")) {
+      box.innerHTML = `<p class="err">This delivery note was already received on this phone (see My entries).</p>`; return;
+    }
+    S.dirty = true;
+    box.innerHTML = `<div class="card found">
+      <div style="font-size:20px">🧾 <b>${esc(d.bill_no)}</b></div>
+      <div class="small">Sent by <b>${esc(d.user_name)}</b> · ${esc(d.saved_at_lk)} (Sri Lanka)${d.note ? `<br>📝 ${esc(d.note)}` : ""}</div>
+      ${d.status === "REVIEW" ? `<p class="err small">This note is waiting for Admin review. You can still record your count; it will be posted after the review.</p>` : ""}
+      <p class="small muted">Count each item by hand and type the number you actually received. / ඇත්තටම ලැබුණු ගණන ටයිප් කරන්න.</p>
+      ${d.items.map((i) => `<div class="line" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)">
+        <div>${pname(i)}<div class="small muted">Sent / යැවූ: <b>${i.qty}</b></div></div>
+        <input type="number" inputmode="numeric" min="0" max="${i.qty}" data-pid="${i.product_id}" data-sent="${i.qty}" style="width:110px;text-align:center;font-size:22px;font-weight:800" placeholder="?"></div>`).join("")}
+      <label>Received by (name) / භාරගත් අයගේ නම *</label><input id="rcvBy" maxlength="80" value="${esc(me().full_name)}">
+      <label>Note (optional) / සටහන</label><input id="rcvNote" maxlength="500">
+      <div id="rcvConfirm"></div><p id="rcvErr" class="err"></p>
+      <button class="block" id="rcvSave">Save – order received / ලැබුණා ලෙස සුරකින්න</button></div>`;
+    let confirming = false;
+    box.querySelectorAll("input").forEach((i) => (i.oninput = () => { confirming = false; document.getElementById("rcvConfirm").innerHTML = ""; document.getElementById("rcvSave").textContent = "Save – order received / ලැබුණා ලෙස සුරකින්න"; }));
+    document.getElementById("rcvSave").onclick = async () => {
+      const errEl = document.getElementById("rcvErr"); errEl.textContent = "";
+      const rows = [...box.querySelectorAll("input[data-pid]")];
+      const counts = rows.map((inp) => ({ inp, pid: +inp.dataset.pid, sent: +inp.dataset.sent, v: inp.value.trim() }));
+      const bad = counts.find((c) => c.v === "" || !/^\d+$/.test(c.v) || +c.v > c.sent);
+      if (bad) { errEl.textContent = bad.v === "" ? "Type the counted number for every item (0 if none arrived)." : `Counted number cannot be more than ${bad.sent} sent.`; bad.inp.focus(); return; }
+      const by = document.getElementById("rcvBy").value.trim();
+      if (!by) { errEl.textContent = "Write the name of the person who received the goods."; return; }
+      const diffs = counts.filter((c) => +c.v !== c.sent);
+      if (!confirming) {
+        confirming = true;
+        document.getElementById("rcvConfirm").innerHTML = `<div class="card" style="background:#fff8ec;color:#2b1d12"><b>Please confirm / තහවුරු කරන්න</b><br>
+          ${d.items.map((i) => { const c = counts.find((x) => x.pid === i.product_id); return `${esc(i.name_en)}: <b>${c.v}</b> of ${i.qty}${+c.v !== i.qty ? ` <span class="err">(${+c.v - i.qty})</span>` : ""}`; }).join("<br>")}
+          <br>Received by: <b>${esc(by)}</b>${diffs.length ? `<br><span class="err">Differences will be sent to the Admin.</span>` : ""}</div>`;
+        document.getElementById("rcvSave").textContent = "Confirm & save / තහවුරු කර සුරකින්න"; return;
+      }
+      S.busy = true; document.getElementById("rcvSave").disabled = true;
+      const now = new Date();
+      let entry = { rid: uuid(), type: "RECEIPT", note: document.getElementById("rcvNote").value.trim(), saved_at: now.toISOString(), saved_lk: lkTime(now),
+        user_id: session().user_id, user_name: me().full_name, offline: !navigator.onLine, status: "pending", bill_no: d.bill_no, received_by: by,
+        items: d.items.map((i) => ({ product_id: i.product_id, barcode: i.barcode, name_en: i.name_en, name_si: i.name_si, sent: i.qty, qty: +counts.find((x) => x.pid === i.product_id).v })) };
+      S.queue.unshift(entry); saveQueue(); S.dirty = false;
+      if (navigator.onLine) await syncAll();
+      entry = S.queue.find((x) => x.rid === entry.rid) || entry; S.busy = false;
+      toast(entry.status === "synced" ? "Order received ✓ / ලැබුණා" : entry.status === "pending" ? "Saved on phone – will sync" : entry.message, entry.status === "attention" ? "bad" : "ok", 6000);
+      box.innerHTML = `<h2>Saved / සුරැකිණි</h2>${entryCard(entry)}`; wireEntryActions(box);
+    };
+  }
+  wireScanner(onCode);
+}
+
 // ================================================================ admin
+function diffSection(r) {
+  const list = r.differences || []; if (!list.length) return "";
+  return `<div class="card" style="border-left:6px solid var(--bad)"><h2 style="margin-top:0">⚠ Received with a difference (${list.length})<span class="si">වෙනසක් සහිතව ලැබුණු</span></h2>
+    <p class="small">The Shop counted less than was sent. The missing pieces are still "In transit". Decide what happened:</p>
+    ${list.map((m) => `<div class="card" data-did="${m.id}"><b>🧾 ${esc(m.bill_no)}</b> · sent by ${esc(m.user_name)} · ${esc(m.saved_at_lk)}<br>
+      ${m.receipt ? `Received by <b>${esc(m.receipt.received_by_name)}</b> (${esc(m.receipt.user_name)}) · ${esc(m.receipt.saved_at_lk)}<br>` : ""}
+      <input placeholder="Admin note (optional)" style="margin:8px 0">
+      <div class="row"><button data-diff="RETURN">Return missing to Production Store</button><button class="danger" data-diff="WRITE_OFF">Write off as loss</button></div></div>`).join("")}</div>`;
+}
+function transitSection(r) {
+  const list = r.in_transit || []; if (!list.length) return "";
+  return `<div class="card" style="border-left:6px solid #d89b1d"><h2 style="margin-top:0">🚚 Sent to Shop, not yet received (${list.length})<span class="si">තවම භාර නොගත්</span></h2>
+    ${list.map((m) => `<div style="padding:6px 0;border-bottom:1px solid var(--line)"><b>${esc(m.bill_no)}</b> · ${esc(m.user_name)} · ${esc(m.saved_at_lk)}<br>
+      <span class="small">${m.items.map((i) => `${esc(i.name_en)} ${i.qty}`).join(", ")}</span>
+      <button class="secondary" style="min-height:40px;padding:4px 10px" data-print="${m.id}">🖨 Note</button></div>`).join("")}</div>`;
+}
 function viewAdmin(tab) {
   const tabs = [["report", "Report"], ["staff", "Staff"], ["products", "Products"]];
   $app.innerHTML = `<div class="noprint"><a href="#home"><button class="secondary">← Back</button></a>
@@ -698,9 +829,10 @@ function mvRow(m) {
   return `<tr><td class="small" style="white-space:nowrap">${esc(m.saved_at_lk.slice(0, 10))}<br>${esc(m.saved_at_lk.slice(11))}
       ${m.was_offline ? `<br><span class="muted">offline, synced ${esc((m.received_at_lk || "").slice(11, 16))}</span>` : ""}</td>
     <td class="small">${m.items.map((i) => `${esc(i.name_en)}<br><span class="muted">${esc(i.name_si)}</span>`).join("<br>")}</td>
-    <td class="n small">${m.items.map((i) => `<b>${i.qty}</b><br>&nbsp;`).join("<br>")}</td>
+    <td class="n small">${m.items.map((i) => `<b>${i.qty}</b>${i.sent != null && i.sent !== i.qty ? `<span class="err"> /${i.sent}</span>` : ""}<br>&nbsp;`).join("<br>")}</td>
     <td class="small">${esc(LOC[m.from][0])}</td><td class="small">${esc(LOC[m.to][0])}</td>
-    <td class="small">${esc(m.user_name)}</td><td class="small">${esc(m.note)}</td>
+    <td class="small">${esc(m.user_name)}</td><td class="small">${m.bill_no ? `🧾 <b>${esc(m.bill_no)}</b><br>` : ""}${m.received_by_name ? `✍ Received by ${esc(m.received_by_name)}<br>` : ""}${esc(m.note)}
+      ${m.type === "DISPATCH" ? `<br><button class="secondary" style="min-height:40px;padding:4px 10px" data-print="${m.id}">🖨 Note</button>` : ""}</td>
     <td class="small"><span class="st ${m.status === "POSTED" ? "synced" : m.status === "REVIEW" ? "review" : "cancelled"}">${esc(m.status)}</span></td></tr>`;
 }
 async function adminReport() {
@@ -714,8 +846,9 @@ async function adminReport() {
     const out = document.getElementById("out"); out.innerHTML = "Loading…";
     try {
       const r = await rpc("report", { from: document.getElementById("df").value, to: document.getElementById("dt").value });
-      const L = ["PRODUCTION", "MINI", "SHOP"];
+      const L = ["PRODUCTION", "MINI", "SHOP", "TRANSIT", "LOSS"];
       out.innerHTML = `<p class="small muted">New Monis Bakery &amp; Restaurant (Pvt) Ltd · ${esc(r.from)} to ${esc(r.to)} (Sri Lanka time) · generated ${esc(r.generated_at_lk)}</p>
+      ${diffSection(r)}${transitSection(r)}
       ${r.review.length ? `<div class="card" style="border-left:6px solid var(--bad)"><h2 style="margin-top:0">⚠ Needs review (${r.review.length})
         <span class="si">සමාලෝචනය අවශ්‍යයි</span></h2><p class="small">Saved offline, but another device had already used the stock. Not counted in balances until you decide.</p>
         ${r.review.map((m) => `<div class="card" data-mid="${m.id}"><b>${esc(MOVES[m.type].title[0])}</b> · ${esc(m.user_name)} · saved ${esc(m.saved_at_lk)}<br>
@@ -723,14 +856,23 @@ async function adminReport() {
           <p class="err small">${esc(m.review_reason)}</p>${m.note ? `<p class="small">📝 ${esc(m.note)}</p>` : ""}
           <div class="row"><button data-res="POST">Post these quantities</button><button class="danger" data-res="CANCEL">Cancel entry</button></div></div>`).join("")}</div>` : ""}
       <div class="card"><h2 style="margin-top:0">Totals in period<span class="si">කාලය තුළ එකතුව</span></h2><div class="scroll"><table>
-        <tr><th>Product</th><th class="n">Produced<span class="si">නිෂ්පාදිත</span></th><th class="n">To Mini Store<span class="si">කුඩා ගබඩාවට</span></th><th class="n">To Shop<span class="si">සාප්පුවට</span></th></tr>
-        ${r.products.map((p) => `<tr><td>${pname(p)}</td><td class="n">${p.produced}</td><td class="n">${p.transferred}</td><td class="n">${p.collected}</td></tr>`).join("")}</table></div></div>
+        <tr><th>Product</th><th class="n">Produced<span class="si">නිෂ්පාදිත</span></th><th class="n">To Mini Store<span class="si">කුඩා ගබඩාවට</span></th><th class="n">Mini → Shop<span class="si">සාප්පුවට</span></th><th class="n">Sent direct<span class="si">කෙලින්ම යැවූ</span></th><th class="n">Received direct<span class="si">භාරගත්</span></th></tr>
+        ${r.products.map((p) => `<tr><td>${pname(p)}</td><td class="n">${p.produced}</td><td class="n">${p.transferred}</td><td class="n">${p.collected}</td><td class="n">${p.dispatched || 0}</td><td class="n">${p.received_direct || 0}</td></tr>`).join("")}</table></div></div>
       <div class="card"><h2 style="margin-top:0">Balances at end of ${esc(r.to)}<span class="si">ශේෂ</span></h2><div class="scroll"><table>
         <tr><th>Product</th>${L.map((l) => `<th class="n">${esc(LOC[l][0])}</th>`).join("")}</tr>
         ${r.products.map((p) => `<tr><td>${pname(p)}</td>${L.map((l) => `<td class="n"><b>${p.balance_end[l]}</b></td>`).join("")}</tr>`).join("")}</table></div></div>
       <h2>Movements (${r.movements.length})<span class="si">චලනයන්</span></h2>
       <div class="scroll"><table><tr><th>Date &amp; time (LK)</th><th>Product</th><th class="n">Qty</th><th>From</th><th>To</th><th>User</th><th>Note</th><th>Status</th></tr>
         ${r.movements.map(mvRow).join("")}</table></div>`;
+      const byId = {}; [...r.movements, ...r.in_transit || [], ...r.differences || []].forEach((m) => (byId[m.id] = m));
+      out.querySelectorAll("[data-print]").forEach((b) => (b.onclick = () => printDeliveryNote(noteFromServer(byId[b.dataset.print]))));
+      out.querySelectorAll("[data-diff]").forEach((b) => (b.onclick = async () => {
+        const card = b.closest("[data-did]"); b.disabled = true;
+        try {
+          await rpc("resolve_difference", { movement_id: +card.dataset.did, action: b.dataset.diff, note: card.querySelector("input").value });
+          toast(b.dataset.diff === "RETURN" ? "Returned to Production Store" : "Written off", "ok"); refreshBoot().catch(() => {}); run();
+        } catch (e) { toast(e.message, "bad"); b.disabled = false; }
+      }));
       out.querySelectorAll("[data-res]").forEach((b) => (b.onclick = async () => {
         const card = b.closest("[data-mid]"); b.disabled = true;
         const items = [...card.querySelectorAll("input[data-pid]")].map((i) => ({ product_id: +i.dataset.pid, qty: parseInt(i.value, 10) || 0 }));
@@ -801,7 +943,32 @@ function adminProducts() {
 
 // ================================================================ start
 async function start() {
-  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+  if ("serviceWorker" in navigator) {
+    // Automatic update: a new version installs in the background, then the app reloads itself
+    // (never in the middle of a save or while items are being entered).
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.register("sw.js").then((reg) => {
+      const check = () => reg.update().catch(() => {});
+      document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") check(); });
+      setInterval(check, 5 * 60 * 1000);
+    }).catch(() => {});
+    let reloading = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (!hadController || reloading) return;
+      reloading = true;
+      const go = () => {
+        const onEntryScreen = /^#(move|receive|additem)/.test(location.hash);
+        if (S.busy || S.syncing || S.dirty || (onEntryScreen && document.querySelector("#lines .line, #dnBox .found"))) {
+          document.getElementById("netbar").className = "netbar wait";
+          document.getElementById("netbar").textContent = "New version ready – it will update after you save. / අලුත් සංස්කරණය සූදානම්";
+          return setTimeout(go, 2000);
+        }
+        toast("Updating to the new version… / යාවත්කාලීන වෙමින්", "info", 2000);
+        setTimeout(() => location.reload(), 600);
+      };
+      go();
+    });
+  }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   route();
   if (configured() && session()) syncAll().then(() => { if (!S.boot) route(); });

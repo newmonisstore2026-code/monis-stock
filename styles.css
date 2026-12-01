@@ -91,3 +91,22 @@ a{color:inherit;text-decoration:none}
 .st{white-space:normal;text-align:center}
 /* printing just the new item's label */
 @media print{body.print-label main>*:not(#niDone){display:none!important}body.print-label #niDone .card{border:none}}
+
+/* ---- v2.2: delivery note (printed or saved as PDF) ---- */
+#printArea{display:none}
+@media print{
+  body.print-note>*:not(#printArea){display:none!important}
+  body.print-note #printArea{display:block!important}
+  @page{size:A4;margin:10mm}
+}
+.dn{color:#000;background:#fff;font:13pt/1.35 system-ui,"Noto Sans Sinhala",sans-serif}
+.dn-head{display:flex;justify-content:space-between;gap:12px;border-bottom:2px solid #000;padding-bottom:8px}
+.dn-co{font-size:15pt}.dn-title{font-size:17pt;font-weight:800}
+.dn-bill{text-align:center;width:62mm}.dn-bill svg{width:100%;height:16mm}
+.dn table{width:100%;border-collapse:collapse;margin-top:8px;font-size:12pt}
+.dn td,.dn th{border:1px solid #000;padding:5px 6px;color:#000;text-transform:none;letter-spacing:0;font-size:12pt}
+.dn th{background:#eee}.dn .n{text-align:right}
+.dn-meta td:first-child{width:38%}
+.dn-sign td{width:50%;height:34mm;vertical-align:top}
+.dn-foot{font-size:10pt;margin-top:8px}
+.st.wait{background:#fff2d6;color:#7a5200}
