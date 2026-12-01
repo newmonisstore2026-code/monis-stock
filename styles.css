@@ -131,3 +131,7 @@ a{color:inherit;text-decoration:none}
 }
 @page labels{size:A4;margin:0}
 .a4{page:labels}
+
+.dn-sign3 td{width:33.3%}
+
+@media print{html,body{background:#fff!important}}

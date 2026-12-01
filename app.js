@@ -45,7 +45,8 @@ const MOVES = {
                 qty: ["Quantity physically collected", "ගණන් කර ගත් සැබෑ ප්‍රමාණය"], roles: ["MANAGER"], note: true },
   DISPATCH:   { title: ["Send directly to Shop", "කෙලින්ම සාප්පුවට යැවීම"], from: "PRODUCTION", to: "TRANSIT",
                 qty: ["Quantity sent", "යවන ප්‍රමාණය"], roles: ["STOREKEEPER", "MANAGER"] },
-  RECEIPT:    { title: ["Receive at Shop", "සාප්පුවට භාරගැනීම"], from: "TRANSIT", to: "SHOP", roles: ["MANAGER", "CASHIER"] },
+  RECEIPT:    { title: ["Receive delivery (Shop / Branch)", "භාණ්ඩ භාරගැනීම (සාප්පුව / ශාඛාව)"], from: "TRANSIT", to: "SHOP", roles: ["MANAGER", "CASHIER"] },
+  BRANCH:     { title: ["Send to Branch (bill)", "ශාඛාවට යැවීම (බිල්පත)"], from: "PRODUCTION", to: "TRANSIT", roles: ["STOREKEEPER"] },
   ADJUST:     { title: ["Admin adjustment", "පරිපාලක සංශෝධනය"], from: "TRANSIT", to: "PRODUCTION", roles: [] },
 };
 const ROLE = { PENDING: ["Waiting for approval", "අනුමැතිය බලාපොරොත්තුවෙන්"], STOREKEEPER: ["Storekeeper", "ගබඩා භාරකරු"], CASHIER: ["Cashier", "මුදල් අයකැමි"],
@@ -165,7 +166,15 @@ const products = () => ((S.boot && S.boot.products) || []).filter((p) => p.activ
 const productByBarcode = (code) => products().find((p) => p.barcode === String(code).trim());
 const productById = (id) => ((S.boot && S.boot.products) || []).find((p) => p.id === id);
 
-function effect(entry) { const m = MOVES[entry.type]; return { from: m.from === "BAKERY" ? null : m.from, to: m.to }; }
+function effect(entry) {
+  const m = MOVES[entry.type]; let to = m.to;
+  if (entry.type === "RECEIPT") to = entry.destination || "SHOP";
+  return { from: m.from === "BAKERY" ? null : m.from, to };
+}
+const branches = (all) => ((S.boot && S.boot.branches) || []).filter((b) => all || b.active);
+function syncLocs() { branches(true).forEach((b) => (LOC[b.code] = [b.name_en, b.name_si])); }
+function setBoot(b) { b.fetched_at = Date.now(); S.boot = b; LS.set("boot", b); syncLocs(); }
+const titleOf = (e) => (e.type === "DISPATCH" && e.destination && e.destination !== "SHOP" ? MOVES.BRANCH.title : MOVES[e.type].title);
 // Balances = last server balances + entries on this phone that have not synced yet.
 function projectedBalances() {
   const b = JSON.parse(JSON.stringify((S.boot && S.boot.balances) || {}));
@@ -174,7 +183,7 @@ function projectedBalances() {
     const { from, to } = effect(e);
     for (const it of e.items) {
       const k = String(it.product_id); b[k] = b[k] || { PRODUCTION: 0, MINI: 0, SHOP: 0, TRANSIT: 0 };
-      if (from) b[k][from] -= it.qty; b[k][to] += it.qty;
+      if (from) b[k][from] = (b[k][from] || 0) - it.qty; b[k][to] = (b[k][to] || 0) + it.qty;
     }
   }
   return b;
@@ -185,7 +194,7 @@ const attentionCount = () => S.queue.filter((e) => e.status === "attention" || e
 async function refreshBoot() {
   const b = await rpc("app_bootstrap", {});
   b.fetched_at = Date.now();
-  S.boot = b; LS.set("boot", b);
+  setBoot(b);
   return b;
 }
 
@@ -196,6 +205,7 @@ async function syncEntry(e) {
   try {
     r = await rpc("post_movement", { request_id: e.rid, type: e.type, note: e.note, saved_at: e.saved_at,
       offline: !!e.offline, bill_no: e.bill_no, received_by: e.received_by,
+      destination: e.type === "DISPATCH" ? e.destination || "SHOP" : undefined, driver: e.driver, vehicle: e.vehicle, preset_name: e.preset_name,
       items: e.items.map((i) => ({ product_id: i.product_id, qty: i.qty })) });
   } catch (err) {
     if (err.network) { e.offline = true; e.message = "Waiting for internet"; return "net"; }
@@ -215,7 +225,7 @@ async function syncEntry(e) {
     const bal = (S.boot && S.boot.balances) || {}; const { from, to } = effect(e);
     if (!r.duplicate) for (const it of r.movement.items) {
       const k = String(it.product_id); bal[k] = bal[k] || { PRODUCTION: 0, MINI: 0, SHOP: 0, TRANSIT: 0 };
-      if (from) bal[k][from] -= it.qty; bal[k][to] += it.qty;
+      if (from) bal[k][from] = (bal[k][from] || 0) - it.qty; bal[k][to] = (bal[k][to] || 0) + it.qty;
     }
   } else if (r.status === "REVIEW") {
     e.status = "review";
@@ -345,7 +355,9 @@ function route() {
   const [a, b] = (location.hash.slice(1) || "home").split("-");
   onDataChanged = () => { renderNet(); };
   if (navigator.onLine) setTimeout(syncAll, 0); // fresh balances from the server whenever a screen opens
-  if (a === "move" && MOVES[b] && b !== "RECEIPT" && b !== "ADJUST") return viewMove(b);
+  if (a === "move" && MOVES[b] && !["RECEIPT", "ADJUST", "BRANCH"].includes(b)) return viewMove(b);
+  if (a === "branchbill" && u.role === "STOREKEEPER") return viewBranchBill();
+  if (a === "branches" && ["STOREKEEPER", "ADMIN"].includes(u.role)) return viewBranches();
   if (a === "receive" && ["MANAGER", "CASHIER"].includes(u.role)) return viewReceive();
   if (a === "labels" && ["STOREKEEPER", "ADMIN"].includes(u.role)) return viewLabels();
   if (a === "entries") return viewEntries();
@@ -366,7 +378,7 @@ function viewPending() {
 
 // ================================================================ home
 function balancesTable() {
-  const b = projectedBalances(); const locs = ["PRODUCTION", "MINI", "SHOP", "TRANSIT"];
+  const b = projectedBalances(); const locs = ["PRODUCTION", "MINI", "SHOP", ...branches(false).map((x) => x.code), "TRANSIT"];
   return `<div class="scroll"><table>
     <tr><th>Product / භාණ්ඩය</th>${locs.map((l) => `<th class="n">${esc(LOC[l][0])}<span class="si">${esc(LOC[l][1])}</span></th>`).join("")}</tr>
     ${products().map((p) => `<tr><td>${pname(p)}<div class="small muted">${esc(p.barcode)}</div></td>
@@ -377,11 +389,12 @@ function balancesTable() {
 function viewHome() {
   const u = me(); const actions = [];
   if (u.role === "STOREKEEPER") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#move-TRANSFER", MOVES.TRANSFER.title],
-                                             ["#move-DISPATCH", MOVES.DISPATCH.title], ["#additem", ["Add new item", "අලුත් භාණ්ඩයක් එක් කරන්න"]], ["#labels", ["Barcode labels (A4)", "බාර්කෝඩ් ලේබල (A4)"]]);
+                                             ["#move-DISPATCH", MOVES.DISPATCH.title], ["#branchbill", MOVES.BRANCH.title],
+                                             ["#branches", ["Branches & presets", "ශාඛා සහ ලැයිස්තු"]], ["#additem", ["Add new item", "අලුත් භාණ්ඩයක් එක් කරන්න"]], ["#labels", ["Barcode labels (A4)", "බාර්කෝඩ් ලේබල (A4)"]]);
   if (u.role === "MANAGER") actions.push(["#move-COLLECTION", MOVES.COLLECTION.title], ["#move-DISPATCH", MOVES.DISPATCH.title],
                                          ["#receive", MOVES.RECEIPT.title]);
   if (u.role === "CASHIER") actions.push(["#receive", MOVES.RECEIPT.title]);
-  if (u.role === "ADMIN") actions.push(["#admin-report", ["Reports", "වාර්තා"]], ["#admin-staff", ["Staff sign-ins", "කාර්ය මණ්ඩලය"]],
+  if (u.role === "ADMIN") actions.push(["#admin-bills", ["Bills dashboard", "බිල්පත් පුවරුව"]], ["#branches", ["Branches & presets", "ශාඛා සහ ලැයිස්තු"]], ["#admin-report", ["Reports", "වාර්තා"]], ["#admin-staff", ["Staff sign-ins", "කාර්ය මණ්ඩලය"]],
                                        ["#admin-products", ["Products & barcodes", "භාණ්ඩ සහ බාර්කෝඩ්"]], ["#labels", ["Barcode labels (A4)", "බාර්කෝඩ් ලේබල (A4)"]]);
   const draw = () => {
     const att = attentionCount() + (u.role === "ADMIN" ? (S.boot.review_count || 0) : 0);
@@ -626,7 +639,7 @@ function viewAddItem() {
     btn.disabled = true; btn.textContent = "Saving…";
     try {
       const r = await rpc("add_product", body);
-      const added = r.added; delete r.added; r.fetched_at = Date.now(); S.boot = r; LS.set("boot", r);
+      const added = r.added; delete r.added; setBoot(r);
       f.reset(); confirming = false; document.getElementById("niConfirm").innerHTML = ""; drawList();
       document.getElementById("niDone").innerHTML = `<div class="card found"><h2 style="margin-top:0">Added ✓ / එක් කළා</h2>
         <div class="label-sheet"><div class="label"><div><b>${esc(added.name_si)}</b> · ${esc(added.name_en)}</div>${code128svg(added.barcode)}<div class="small">${esc(added.barcode)}</div></div></div>
@@ -644,10 +657,11 @@ function viewAddItem() {
 function entryCard(e) {
   const m = e.movement; const t = MOVES[e.type];
   return `<div class="card entry ${e.status}" data-rid="${esc(e.rid)}">
-    <div class="row"><span><span class="pill ${e.type}">${esc(t.title[0])}</span></span>
+    <div class="row"><span><span class="pill ${e.type}">${esc(titleOf(e)[0])}</span></span>
       <span style="text-align:right"><span class="st ${e.status}">${esc(STATUS[e.status][0])}</span></span></div>
     <div class="small muted">${esc(STATUS[e.status][1])}</div>
-    <div style="margin-top:6px">${esc(LOC[t.from][0])} → <b>${esc(LOC[t.to][0])}</b></div>
+    <div style="margin-top:6px">${esc(LOC[t.from][0])} → <b>${esc((LOC[e.type === "DISPATCH" ? e.destination || "SHOP" : effect(e).to] || ["?"])[0])}</b></div>
+    ${e.driver ? `<div class="small">🚚 Driver <b>${esc(e.driver)}</b>${e.vehicle ? ` · ${esc(e.vehicle)}` : ""}</div>` : ""}
     ${e.bill_no ? `<div style="margin-top:4px">🧾 Delivery note <b>${esc(e.bill_no)}</b></div>` : ""}
     ${(m ? m.items : e.items).map((i) => `<div style="display:flex;justify-content:space-between"><span>${esc(i.name_si)} / ${esc(i.name_en)}</span><b>${i.qty}${i.sent != null ? ` <span class="small muted">of ${i.sent} sent</span>` : ""}</b></div>`).join("")}
     ${e.received_by ? `<div class="small">✍ Received by <b>${esc(e.received_by)}</b></div>` : ""}
@@ -705,16 +719,19 @@ function viewEntries() {
 }
 
 // ================================================================ delivery note (print / PDF)
-function genBill() {
+function genBill(prefix = "DN") {
   const d = lkTime(Date.now()); const A = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
   const r = crypto.getRandomValues(new Uint8Array(4));
-  return "DN" + d.slice(2, 4) + d.slice(5, 7) + d.slice(8, 10) + "-" + Array.from(r, (x) => A[x % A.length]).join("");
+  return prefix + d.slice(2, 4) + d.slice(5, 7) + d.slice(8, 10) + "-" + Array.from(r, (x) => A[x % A.length]).join("");
 }
-const noteFromEntry = (e) => ({ bill_no: e.bill_no, saved_lk: e.saved_lk, user_name: e.user_name, note: e.note, items: e.items, synced: e.status === "synced" });
-const noteFromServer = (m) => ({ bill_no: m.bill_no, saved_lk: m.saved_at_lk, user_name: m.user_name, note: m.note, items: m.items, synced: true });
+const noteFromEntry = (e) => ({ bill_no: e.bill_no, saved_lk: e.saved_lk, user_name: e.user_name, note: e.note, items: e.items, synced: e.status === "synced",
+  dest: e.destination || "SHOP", driver: e.driver, vehicle: e.vehicle, preset: e.preset_name, role: "Storekeeper" });
+const noteFromServer = (m) => ({ bill_no: m.bill_no, saved_lk: m.saved_at_lk, user_name: m.user_name, note: m.note, items: m.items, synced: true,
+  dest: m.dest || "SHOP", driver: m.driver, vehicle: m.vehicle, preset: m.preset_name, role: (ROLE[m.user_role] || [""])[0] });
 function printDeliveryNote(n) {
   const total = n.items.reduce((a, i) => a + i.qty, 0);
   let el = document.getElementById("printArea"); if (!el) { el = document.createElement("div"); el.id = "printArea"; document.body.appendChild(el); }
+  if (n.dest && n.dest !== "SHOP") return printBranchBill(n, total, el);
   el.innerHTML = `<div class="dn">
     <div class="dn-head"><div><b class="dn-co">New Monis Bakery &amp; Restaurant (Pvt) Ltd</b><br>
       <span class="dn-title">DELIVERY NOTE / බෙදාහැරීමේ පත්‍රිකාව</span><br>Production Store → Shop (direct)<br>නිෂ්පාදන ගබඩාව → සාප්පුව</div>
@@ -734,12 +751,178 @@ function printDeliveryNote(n) {
   try { window.print(); } catch (_) { toast("Printing is not available here", "bad"); done(); }
 }
 
+function printBranchBill(n, total, el) {
+  const to = LOC[n.dest] || [n.dest, ""];
+  el.innerHTML = `<div class="dn">
+    <div class="dn-head"><div><b class="dn-co">New Monis Bakery &amp; Restaurant (Pvt) Ltd</b><br>
+      <span class="dn-title">BRANCH DELIVERY BILL<br>ශාඛා බෙදාහැරීමේ බිල්පත</span><br>Production Store → <b>${esc(to[0])}</b><br>නිෂ්පාදන ගබඩාව → ${esc(to[1])}</div>
+      <div class="dn-bill">${code128svg(n.bill_no)}<div><b>${esc(n.bill_no)}</b></div></div></div>
+    <table class="dn-meta"><tr><td>Bill No / බිල් අංකය</td><td><b>${esc(n.bill_no)}</b></td></tr>
+      <tr><td>Date &amp; time / දිනය සහ වේලාව</td><td><b>${esc(n.saved_lk)}</b> (Sri Lanka)</td></tr>
+      <tr><td>To branch / ශාඛාව</td><td><b>${esc(to[0])}</b> – ${esc(to[1])}</td></tr>
+      <tr><td>Driver / රියදුරු</td><td><b>${esc(n.driver || "")}</b>${n.vehicle ? ` · Vehicle ${esc(n.vehicle)}` : ""}</td></tr>
+      <tr><td>Prepared by (signed in) / සකස් කළේ</td><td><b>${esc(n.user_name)}</b>${n.role ? ` (${esc(n.role)})` : ""}</td></tr>
+      ${n.preset ? `<tr><td>Preset used / භාවිත කළ ලැයිස්තුව</td><td>${esc(n.preset)}</td></tr>` : ""}
+      ${n.note ? `<tr><td>Note / සටහන</td><td>${esc(n.note)}</td></tr>` : ""}</table>
+    <table class="dn-items"><tr><th>#</th><th>Item / භාණ්ඩය</th><th>Barcode</th><th class="n">Qty sent<br>යැවූ</th><th class="n">Qty received<br>ලැබුණු</th></tr>
+      ${n.items.map((i, k) => `<tr><td>${k + 1}</td><td>${esc(i.name_si)}<br>${esc(i.name_en)}</td><td>${esc(i.barcode || "")}</td><td class="n"><b>${i.qty}</b></td><td class="n"></td></tr>`).join("")}
+      <tr><td></td><td><b>Total pieces / මුළු කෑලි</b></td><td></td><td class="n"><b>${total}</b></td><td></td></tr></table>
+    <table class="dn-sign dn-sign3"><tr><td><b>Prepared by / සකස් කළේ</b><br>${esc(n.user_name)}<br><br>Signature: ____________<br>${esc(n.saved_lk.slice(0, 16))}</td>
+      <td><b>Driver / රියදුරු</b><br>${esc(n.driver || "")}<br><br>Signature: ____________<br>Date/time: ____________</td>
+      <td><b>Received by / භාරගත්තේ</b><br>Name: ____________<br><br>Signature: ____________<br>Date/time: ____________</td></tr></table>
+    <p class="dn-foot">Branch: open the New Monis app → "Receive delivery", scan this barcode, check each item and confirm. The person who confirms and the time are recorded and shown to the Admin.${n.synced ? "" : " (Saved on the sender's phone – will sync to the server.)"}</p></div>`;
+  document.body.classList.add("print-note");
+  const done = () => document.body.classList.remove("print-note");
+  window.addEventListener("afterprint", done, { once: true }); setTimeout(done, 60000);
+  try { window.print(); } catch (_) { toast("Printing is not available here", "bad"); done(); }
+}
+
+// ================================================================ Storekeeper: Production Store -> Branch bill
+function viewBranchBill() {
+  const brs = branches(false), presets = ((S.boot && S.boot.presets) || []).filter((p) => p.active);
+  const back = `<a href="#home"><button class="secondary">← Back / ආපසු</button></a>`;
+  if (!brs.length) { $app.innerHTML = `${back}<div class="card"><p>No branches yet. / තවම ශාඛා නැත.</p><a href="#branches"><button class="block">Add a branch / ශාඛාවක් එක් කරන්න</button></a></div>`; return; }
+  const st = { rows: [], preset: "", confirming: false, saving: false };
+  $app.innerHTML = `${back}<h1>${bi(MOVES.BRANCH.title)}</h1>
+    <p class="muted">${esc(LOC.PRODUCTION[0])} → <b>Branch</b></p>
+    <div class="card">
+      <label>Branch / ශාඛාව *</label><select id="bbBranch"><option value="">Choose… / තෝරන්න</option>${brs.map((b) => `<option value="${esc(b.code)}">${esc(b.name_en)} – ${esc(b.name_si)}</option>`).join("")}</select>
+      <label>Driver name / රියදුරුගේ නම *</label><input id="bbDriver" maxlength="80" autocomplete="off">
+      <label>Vehicle no. (optional) / වාහන අංකය</label><input id="bbVehicle" maxlength="30" autocapitalize="characters" autocomplete="off"></div>
+    <div class="card">
+      <label>Preset (saved item list) / සුරැකි ලැයිස්තුව</label>
+      <select id="bbPreset"><option value="">— None / නැත —</option>${presets.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join("")}</select>
+      ${scannerHtml().replace("Scan barcode / බාර්කෝඩ් ස්කෑන් කරන්න", "Add another item / තවත් භාණ්ඩයක්")}<p id="bbFind" class="err"></p></div>
+    <div class="card"><h2 style="margin-top:0">Items & quantities<span class="si">භාණ්ඩ සහ ප්‍රමාණ</span></h2>
+      <div id="bbRows"></div>
+      <label>Note (optional) / සටහන</label><input id="note" maxlength="500">
+      <div id="confirm"></div><p id="bbErr" class="err"></p>
+      <button class="block" id="save">Save bill / බිල්පත සුරකින්න</button>
+      <p class="small muted">Bill number, date & time (Sri Lanka) and your name are added automatically. Works without internet.</p></div>`;
+  const prodAvail = (pid, idx) => ((projectedBalances()[pid] || {}).PRODUCTION || 0) - st.rows.reduce((a, r, i) => a + (i !== idx && r.product.id === pid ? (+r.qty || 0) : 0), 0);
+  const reset = () => { st.confirming = false; document.getElementById("confirm").innerHTML = ""; document.getElementById("save").textContent = "Save bill / බිල්පත සුරකින්න"; };
+  function drawRows() {
+    reset(); S.dirty = st.rows.length > 0;
+    const el = document.getElementById("bbRows");
+    el.innerHTML = st.rows.length ? st.rows.map((r, i) => `<div class="line" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)">
+        <div style="flex:1">${pname(r.product)}<div class="small muted">In Production Store / ඇති: <b>${prodAvail(r.product.id, i)}</b></div></div>
+        <input type="number" inputmode="numeric" min="1" data-i="${i}" value="${esc(r.qty)}" placeholder="Qty" style="width:96px;text-align:center;font-size:22px;font-weight:800">
+        <button class="secondary" data-x="${i}" style="flex:0 0 auto;min-height:48px;padding:4px 12px">✕</button></div>`).join("")
+      : `<p class="muted">Choose a preset or scan items. / ලැයිස්තුවක් තෝරන්න හෝ ස්කෑන් කරන්න.</p>`;
+    el.querySelectorAll("input[data-i]").forEach((inp) => (inp.oninput = () => { st.rows[+inp.dataset.i].qty = inp.value.trim(); reset(); }));
+    el.querySelectorAll("[data-x]").forEach((b) => (b.onclick = () => { st.rows.splice(+b.dataset.x, 1); drawRows(); }));
+  }
+  document.getElementById("bbPreset").onchange = (ev) => {
+    const p = presets.find((x) => String(x.id) === ev.target.value);
+    st.preset = p ? p.name : "";
+    if (p) {
+      const keep = Object.fromEntries(st.rows.map((r) => [r.product.id, r.qty]));
+      st.rows = p.product_ids.map((id) => productById(id)).filter((x) => x && x.active).map((x) => ({ product: x, qty: keep[x.id] || "" }));
+    }
+    drawRows();
+    const first = document.querySelector("#bbRows input[data-i]"); if (first) first.focus();
+  };
+  wireScanner((code) => {
+    const p = productByBarcode(code); const msg = document.getElementById("bbFind");
+    if (!p) { msg.textContent = `No product has barcode "${code}".`; return; }
+    msg.textContent = "";
+    let i = st.rows.findIndex((r) => r.product.id === p.id);
+    if (i < 0) { st.rows.push({ product: p, qty: "" }); i = st.rows.length - 1; }
+    drawRows(); const inp = document.querySelector(`#bbRows input[data-i="${i}"]`); if (inp) inp.focus();
+  });
+  ["bbBranch", "bbDriver", "bbVehicle", "note"].forEach((id) => (document.getElementById(id).oninput = reset));
+  drawRows();
+  document.getElementById("save").onclick = async () => {
+    const err = document.getElementById("bbErr"); err.textContent = "";
+    const dest = document.getElementById("bbBranch").value, driver = document.getElementById("bbDriver").value.trim();
+    const vehicle = document.getElementById("bbVehicle").value.trim(), note = document.getElementById("note").value.trim();
+    if (!dest) { err.textContent = "Choose the branch. / ශාඛාව තෝරන්න."; return; }
+    if (!driver) { err.textContent = "Write the driver's name. / රියදුරුගේ නම ලියන්න."; document.getElementById("bbDriver").focus(); return; }
+    if (!st.rows.length) { err.textContent = "Add at least one item."; return; }
+    for (let i = 0; i < st.rows.length; i++) {
+      const q = st.rows[i].qty;
+      if (!/^\d+$/.test(q) || +q < 1) { err.textContent = `Type the quantity for ${st.rows[i].product.name_en}, or remove it (✕).`; return; }
+      if (+q > prodAvail(st.rows[i].product.id, i)) { err.textContent = `Only ${prodAvail(st.rows[i].product.id, i)} ${st.rows[i].product.name_en} in the Production Store.`; return; }
+    }
+    const btn = document.getElementById("save");
+    if (!st.confirming) {
+      st.confirming = true;
+      document.getElementById("confirm").innerHTML = `<div class="card" style="background:#fff8ec;color:#2b1d12"><b>Please confirm / තහවුරු කරන්න</b><br>
+        To <b>${esc(LOC[dest][0])}</b> · Driver <b>${esc(driver)}</b>${vehicle ? ` · ${esc(vehicle)}` : ""}<br>
+        ${st.rows.map((r) => `${esc(r.product.name_en)} (${esc(r.product.name_si)}): <b>${r.qty}</b>`).join("<br>")}
+        <br>Total pieces: <b>${st.rows.reduce((a, r) => a + +r.qty, 0)}</b></div>`;
+      btn.textContent = "Confirm & save bill / තහවුරු කර සුරකින්න"; return;
+    }
+    if (st.saving) return; st.saving = true; S.busy = true; btn.disabled = true;
+    const now = new Date();
+    let entry = { rid: uuid(), type: "DISPATCH", note, saved_at: now.toISOString(), saved_lk: lkTime(now), bill_no: genBill("BR"),
+      destination: dest, driver, vehicle, preset_name: st.preset, user_id: session().user_id, user_name: me().full_name,
+      offline: !navigator.onLine, status: "pending",
+      items: st.rows.reduce((acc, r) => { const x = acc.find((a) => a.product_id === r.product.id);
+        if (x) x.qty += +r.qty; else acc.push({ product_id: r.product.id, barcode: r.product.barcode, name_en: r.product.name_en, name_si: r.product.name_si, qty: +r.qty });
+        return acc; }, []) };
+    S.queue.unshift(entry); saveQueue(); st.rows = []; drawRows(); S.dirty = false;
+    if (navigator.onLine) await syncAll();
+    entry = S.queue.find((x) => x.rid === entry.rid) || entry;
+    st.saving = false; S.busy = false; btn.disabled = false;
+    toast(entry.status === "synced" ? `Bill ${entry.bill_no} saved ✓ – tap Print` : entry.status === "pending" ? "Saved on phone – will sync" : entry.message, entry.status === "attention" ? "bad" : "ok", 6000);
+    const r = document.createElement("div"); r.id = "lastEntry"; r.innerHTML = `<h2>Saved bill<span class="si">සුරැකි බිල්පත</span></h2>${entryCard(entry)}`;
+    const old = document.getElementById("lastEntry"); if (old) old.remove(); $app.appendChild(r); wireEntryActions(r); r.scrollIntoView({ behavior: "smooth" });
+  };
+}
+
+// ================================================================ Branches & presets (Admin / Storekeeper)
+function viewBranches() {
+  const back = `<a href="#home"><button class="secondary">← Back / ආපසු</button></a>`;
+  if (!navigator.onLine) { $app.innerHTML = `${back}<p class="err">This screen needs internet. / අන්තර්ජාලය අවශ්‍යයි.</p>`; return; }
+  const draw = (editId) => {
+    const brs = branches(true), presets = (S.boot && S.boot.presets) || [], prods = products();
+    const ed = editId === "new" ? { id: "", name: "", product_ids: [] } : presets.find((p) => p.id === editId);
+    $app.innerHTML = `${back}<h1>${bi(["Branches & presets", "ශාඛා සහ ලැයිස්තු"])}</h1>
+      <div class="card"><h2 style="margin-top:0">Branches / ශාඛා</h2>
+        ${brs.map((b) => `<form class="brf" data-id="${b.id}" style="border-bottom:1px solid var(--line);padding:8px 0">
+          <div class="row"><input name="name_en" value="${esc(b.name_en)}" required><input name="name_si" value="${esc(b.name_si)}" required></div>
+          <div class="row" style="margin-top:6px"><button>Save</button><button type="button" class="secondary" data-act="${b.active ? 0 : 1}">${b.active ? "Switch off" : "Switch on"}</button></div>
+          ${b.active ? "" : `<span class="st cancelled">switched off</span>`}</form>`).join("") || `<p class="muted">No branches yet.</p>`}
+        <form id="newBr" style="margin-top:10px"><b>Add branch / ශාඛාවක් එක් කරන්න</b>
+          <label>English name</label><input name="name_en" required placeholder="e.g. Kandy Branch">
+          <label>Sinhala name / සිංහල නම</label><input name="name_si" required placeholder="උදා: මහනුවර ශාඛාව">
+          <button class="block">Add branch</button></form></div>
+      <div class="card"><h2 style="margin-top:0">Presets (saved item lists) / සුරැකි ලැයිස්තු</h2>
+        <p class="small muted">A preset is a list of items. When making a branch bill, choose the preset and type the quantities.</p>
+        ${presets.map((p) => `<div style="border-bottom:1px solid var(--line);padding:8px 0"><b>${esc(p.name)}</b> ${p.active ? "" : `<span class="st cancelled">off</span>`}
+          <div class="small">${p.product_ids.map((id) => esc((productById(id) || { name_en: "?" }).name_en)).join(", ")}</div>
+          <div class="row" style="margin-top:6px"><button class="secondary" data-edit="${p.id}">Edit</button>
+          <button class="secondary" data-ptoggle="${p.id}">${p.active ? "Switch off" : "Switch on"}</button></div></div>`).join("") || `<p class="muted">No presets yet.</p>`}
+        ${ed ? `<div class="card" style="background:var(--bg)"><b>${ed.id ? "Edit preset" : "New preset"}</b>
+            <label>Preset name / නම</label><input id="pName" value="${esc(ed.name)}" placeholder="e.g. Kandy daily order">
+            ${prods.map((x) => `<label style="display:flex;gap:10px;align-items:center;font-weight:400"><input type="checkbox" data-pid="${x.id}" ${ed.product_ids.includes(x.id) ? "checked" : ""} style="width:28px;min-height:28px"> ${pname(x)}</label>`).join("")}
+            <div class="row"><button id="pSave">Save preset</button><button class="secondary" id="pCancel">Cancel</button></div></div>`
+          : `<button class="block" id="pNew">+ New preset / අලුත් ලැයිස්තුවක්</button>`}</div>`;
+    const call = async (fn, body, msg) => { try { setBoot(await rpc(fn, body)); toast(msg, "ok"); draw(); } catch (e) { toast(e.network ? "No internet" : e.message, "bad", 6000); } };
+    $app.querySelectorAll("form.brf").forEach((f) => {
+      f.onsubmit = (e) => { e.preventDefault(); call("save_branch", { id: +f.dataset.id, name_en: f.name_en.value, name_si: f.name_si.value }, "Branch saved"); };
+      f.querySelector("[data-act]").onclick = (e) => call("save_branch", { id: +f.dataset.id, name_en: f.name_en.value, name_si: f.name_si.value, active: e.target.dataset.act === "1" }, "Saved");
+    });
+    document.getElementById("newBr").onsubmit = (e) => { e.preventDefault(); const f = e.target; call("save_branch", { name_en: f.name_en.value, name_si: f.name_si.value }, "Branch added"); };
+    $app.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => draw(+b.dataset.edit)));
+    $app.querySelectorAll("[data-ptoggle]").forEach((b) => (b.onclick = () => { const p = presets.find((x) => x.id === +b.dataset.ptoggle);
+      call("save_preset", { id: p.id, name: p.name, product_ids: p.product_ids, active: !p.active }, "Saved"); }));
+    const pn = document.getElementById("pNew"); if (pn) pn.onclick = () => draw("new");
+    const pc = document.getElementById("pCancel"); if (pc) pc.onclick = () => draw();
+    const ps = document.getElementById("pSave");
+    if (ps) ps.onclick = () => call("save_preset", { id: ed.id, name: document.getElementById("pName").value,
+      product_ids: [...$app.querySelectorAll("input[data-pid]:checked")].map((c) => +c.dataset.pid) }, "Preset saved");
+  };
+  draw();
+}
+
 // ================================================================ Shop receives a delivery note
 function viewReceive() {
   S.dirty = false;
   $app.innerHTML = `<a href="#home"><button class="secondary">← Back / ආපසු</button></a>
     <h1>${bi(MOVES.RECEIPT.title)}</h1>
-    <p class="muted">Scan the barcode on the delivery note, count each item, then save.<br><span class="small">බෙදාහැරීමේ පත්‍රිකාවේ බාර්කෝඩ් එක ස්කෑන් කර, එක් එක් භාණ්ඩය ගණන් කර සුරකින්න.</span></p>
+    <p class="muted">Scan the barcode on the delivery note or branch bill, count each item, then confirm.<br><span class="small">බෙදාහැරීමේ පත්‍රිකාවේ බාර්කෝඩ් එක ස්කෑන් කර, එක් එක් භාණ්ඩය ගණන් කර සුරකින්න.</span></p>
     <div class="card">${scannerHtml().replace("Scan barcode / බාර්කෝඩ් ස්කෑන් කරන්න", "Scan delivery note / බිල්පත ස්කෑන් කරන්න").replace("or type / Bluetooth scanner", "or type bill no. (DN…)")}</div>
     <div id="dnBox"></div>`;
   const box = document.getElementById("dnBox");
@@ -758,6 +941,7 @@ function viewReceive() {
     S.dirty = true;
     box.innerHTML = `<div class="card found">
       <div style="font-size:20px">🧾 <b>${esc(d.bill_no)}</b></div>
+      <div>To / වෙත: <b>${esc(d.dest_name || "Shop")}</b> ${d.dest_name_si ? `– ${esc(d.dest_name_si)}` : ""}${d.driver ? `<br><span class="small">🚚 Driver ${esc(d.driver)}${d.vehicle ? " · " + esc(d.vehicle) : ""}</span>` : ""}</div>
       <div class="small">Sent by <b>${esc(d.user_name)}</b> · ${esc(d.saved_at_lk)} (Sri Lanka)${d.note ? `<br>📝 ${esc(d.note)}` : ""}</div>
       ${d.status === "REVIEW" ? `<p class="err small">This note is waiting for Admin review. You can still record your count; it will be posted after the review.</p>` : ""}
       <p class="small muted">Count each item by hand and type the number you actually received. / ඇත්තටම ලැබුණු ගණන ටයිප් කරන්න.</p>
@@ -789,7 +973,7 @@ function viewReceive() {
       S.busy = true; document.getElementById("rcvSave").disabled = true;
       const now = new Date();
       let entry = { rid: uuid(), type: "RECEIPT", note: document.getElementById("rcvNote").value.trim(), saved_at: now.toISOString(), saved_lk: lkTime(now),
-        user_id: session().user_id, user_name: me().full_name, offline: !navigator.onLine, status: "pending", bill_no: d.bill_no, received_by: by,
+        user_id: session().user_id, user_name: me().full_name, offline: !navigator.onLine, status: "pending", bill_no: d.bill_no, received_by: by, destination: d.dest || "SHOP",
         items: d.items.map((i) => ({ product_id: i.product_id, barcode: i.barcode, name_en: i.name_en, name_si: i.name_si, sent: i.qty, qty: +counts.find((x) => x.pid === i.product_id).v })) };
       S.queue.unshift(entry); saveQueue(); S.dirty = false;
       if (navigator.onLine) await syncAll();
@@ -870,6 +1054,67 @@ function viewLabels() {
 }
 
 // ================================================================ admin
+const BILL_STATE = { IN_TRANSIT: ["On the way", "යමින්", "pending"], RECEIVED: ["Received ✓", "ලැබුණා", "synced"],
+  DIFFERENCE: ["Received – difference", "වෙනසක් ඇත", "attention"], CLOSED: ["Difference settled", "විසඳුවා", "cancelled"] };
+const billState = (m) => (m.status === "REVIEW" ? ["Needs review", "සමාලෝචනය", "review"] : m.status === "CANCELLED" ? ["Cancelled", "අවලංගුයි", "cancelled"] : BILL_STATE[m.dispatch_state] || [m.dispatch_state, "", ""]);
+async function adminBills() {
+  const pane = document.getElementById("pane"); const t = todayLk();
+  const wk = lkTime(Date.now() - 6 * 864e5).slice(0, 10);
+  pane.innerHTML = `<h1>Bills dashboard<span class="si">බිල්පත් පුවරුව</span></h1>
+    <div class="card noprint"><div class="row"><div><label>From / සිට</label><input type="date" id="bf" value="${wk}"></div><div><label>To / දක්වා</label><input type="date" id="bt" value="${t}"></div></div>
+      <div class="row"><div><label>To / වෙත</label><select id="bd"><option value="">All / සියල්ල</option><option value="SHOP">Shop</option>${branches(true).map((b) => `<option value="${esc(b.code)}">${esc(b.name_en)}</option>`).join("")}</select></div>
+        <div><label>Status</label><select id="bs"><option value="">All</option><option value="IN_TRANSIT">On the way</option><option value="RECEIVED">Received ✓</option><option value="DIFFERENCE">Difference</option><option value="CLOSED">Settled</option><option value="REVIEW">Needs review</option></select></div></div>
+      <button class="block" id="bgo">Show bills / පෙන්වන්න</button></div>
+    <div id="bDetail"></div><div id="bList"></div>`;
+  let bills = [];
+  const run = async () => {
+    const out = document.getElementById("bList"); out.innerHTML = "Loading…";
+    try {
+      const r = await rpc("list_bills", { from: document.getElementById("bf").value, to: document.getElementById("bt").value,
+        destination: document.getElementById("bd").value, state: document.getElementById("bs").value });
+      bills = r.bills;
+      const pcs = (m) => m.items.reduce((a, i) => a + i.qty, 0);
+      out.innerHTML = `<p class="small muted">${bills.length} bill(s) · ${esc(r.from)} to ${esc(r.to)} (Sri Lanka time) · tap a bill number to open it</p>
+        <div class="scroll"><table class="stack"><thead><tr><th>Bill No</th><th>Date &amp; time</th><th>To</th><th>Driver</th><th>Prepared by</th><th class="n">Pieces</th><th>Status</th><th>Confirmed by</th></tr></thead><tbody>
+        ${bills.map((m) => { const s = billState(m); return `<tr><td><button class="secondary" data-bill="${m.id}" style="min-height:40px;padding:4px 10px;font-size:15px">🧾 ${esc(m.bill_no)}</button></td>
+          <td class="small" style="white-space:nowrap">${esc(m.saved_at_lk)}</td><td>${esc(m.dest_name || "Shop")}</td><td>${esc(m.driver || "–")}</td><td>${esc(m.user_name)}</td>
+          <td class="n">${pcs(m)}</td><td><span class="st ${s[2]}">${esc(s[0])}</span></td>
+          <td class="small">${m.receipt ? `<b>${esc(m.receipt.user_name)}</b><br>${esc(m.receipt.saved_at_lk)}` : "–"}</td></tr>`; }).join("")}</tbody></table></div>`;
+      out.querySelectorAll("[data-bill]").forEach((b) => (b.onclick = () => showBill(bills.find((x) => x.id === +b.dataset.bill))));
+    } catch (e) { out.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+  };
+  function showBill(m) {
+    const s = billState(m), rc = m.receipt;
+    const rcvd = rc ? Object.fromEntries((rc.items || []).map((i) => [i.product_id, i.qty])) : null;
+    const box = document.getElementById("bDetail");
+    box.innerHTML = `<div class="card" style="border-left:6px solid var(--brand)">
+      <div class="row"><h2 style="margin:0">🧾 ${esc(m.bill_no)}</h2><span style="flex:0 0 auto"><span class="st ${s[2]}">${esc(s[0])}</span></span></div>
+      ${code128svg(m.bill_no).replace("<svg", '<svg style="width:100%;max-width:300px;height:56px;display:block;margin:8px 0"')}
+      <div class="kv"><span>Date &amp; time</span><b>${esc(m.saved_at_lk)} (Sri Lanka)</b>
+        <span>From → To</span><b>${esc(LOC.PRODUCTION[0])} → ${esc(m.dest_name || "Shop")}</b>
+        ${m.driver ? `<span>Driver</span><b>${esc(m.driver)}${m.vehicle ? " · " + esc(m.vehicle) : ""}</b>` : ""}
+        <span>Prepared by</span><b>${esc(m.user_name)} (${esc((ROLE[m.user_role] || [""])[0])})</b>
+        ${m.preset_name ? `<span>Preset</span><b>${esc(m.preset_name)}</b>` : ""}
+        ${m.note ? `<span>Note</span><b>${esc(m.note)}</b>` : ""}
+        ${m.was_offline ? `<span>Synced</span><b>${esc(m.received_at_lk)} (saved offline)</b>` : ""}</div>
+      <table style="margin-top:10px"><tr><th>Item</th><th class="n">Sent</th><th class="n">Received</th></tr>
+        ${m.items.map((i) => { const got = rcvd ? rcvd[i.product_id] ?? 0 : null; return `<tr><td>${pname(i)}</td><td class="n"><b>${i.qty}</b></td>
+          <td class="n">${got == null ? "–" : `<b class="${got !== i.qty ? "err" : ""}">${got}</b>`}</td></tr>`; }).join("")}</table>
+      ${rc ? `<div class="card" style="background:var(--bg);margin-top:10px"><b>✅ Confirmed / තහවුරු කළේ</b><div class="kv" style="margin-top:6px">
+          <span>User</span><b>${esc(rc.user_name)} (@${esc(rc.username || "")}, ${esc((ROLE[rc.user_role] || [rc.user_role || ""])[0])})</b>
+          <span>User ID</span><b class="small">${esc(String(rc.user_id || "").slice(0, 8))}</b>
+          <span>Received by (name)</span><b>${esc(rc.received_by_name)}</b>
+          <span>Confirmed at</span><b>${esc(rc.saved_at_lk)} (Sri Lanka)</b>
+          ${rc.note ? `<span>Note</span><b>${esc(rc.note)}</b>` : ""}</div></div>` : `<p class="muted">Not confirmed yet. / තවම තහවුරු කර නැත.</p>`}
+      ${m.dispatch_state === "CLOSED" ? `<p class="small">Difference settled by ${esc(m.resolved_by_name || "")} · ${esc(m.resolved_at_lk || "")} ${m.resolve_note ? "– " + esc(m.resolve_note) : ""}</p>` : ""}
+      <div class="row"><button id="bPrint">🖨 Print / PDF</button><button class="secondary" id="bClose">Close</button></div></div>`;
+    document.getElementById("bPrint").onclick = () => printDeliveryNote(noteFromServer(m));
+    document.getElementById("bClose").onclick = () => (box.innerHTML = "");
+    box.scrollIntoView({ behavior: "smooth" });
+  }
+  document.getElementById("bgo").onclick = run;
+  run();
+}
 function diffSection(r) {
   const list = r.differences || []; if (!list.length) return "";
   return `<div class="card" style="border-left:6px solid var(--bad)"><h2 style="margin-top:0">⚠ Received with a difference (${list.length})<span class="si">වෙනසක් සහිතව ලැබුණු</span></h2>
@@ -887,12 +1132,12 @@ function transitSection(r) {
       <button class="secondary" style="min-height:40px;padding:4px 10px" data-print="${m.id}">🖨 Note</button></div>`).join("")}</div>`;
 }
 function viewAdmin(tab) {
-  const tabs = [["report", "Report"], ["staff", "Staff"], ["products", "Products"]];
+  const tabs = [["bills", "Bills"], ["report", "Report"], ["staff", "Staff"], ["products", "Products"]];
   $app.innerHTML = `<div class="noprint"><a href="#home"><button class="secondary">← Back</button></a>
     <div class="tabs">${tabs.map(([k, t]) => `<a href="#admin-${k}"><button class="${k === tab ? "on" : ""}">${t}</button></a>`).join("")}</div></div>
     <div id="pane"></div>`;
   if (!navigator.onLine) { document.getElementById("pane").innerHTML = `<p class="err">Admin screens need internet. / අන්තර්ජාලය අවශ්‍යයි.</p>`; return; }
-  ({ report: adminReport, staff: adminStaff, products: adminProducts }[tab] || adminReport)();
+  ({ bills: adminBills, report: adminReport, staff: adminStaff, products: adminProducts }[tab] || adminReport)();
 }
 function mvRow(m) {
   return `<tr><td class="small" style="white-space:nowrap">${esc(m.saved_at_lk.slice(0, 10))}<br>${esc(m.saved_at_lk.slice(11))}
@@ -915,7 +1160,7 @@ async function adminReport() {
     const out = document.getElementById("out"); out.innerHTML = "Loading…";
     try {
       const r = await rpc("report", { from: document.getElementById("df").value, to: document.getElementById("dt").value });
-      const L = ["PRODUCTION", "MINI", "SHOP", "TRANSIT", "LOSS"];
+      const L = ["PRODUCTION", "MINI", "SHOP", ...branches(true).map((x) => x.code), "TRANSIT", "LOSS"];
       out.innerHTML = `<p class="small muted">New Monis Bakery &amp; Restaurant (Pvt) Ltd · ${esc(r.from)} to ${esc(r.to)} (Sri Lanka time) · generated ${esc(r.generated_at_lk)}</p>
       ${diffSection(r)}${transitSection(r)}
       ${r.review.length ? `<div class="card" style="border-left:6px solid var(--bad)"><h2 style="margin-top:0">⚠ Needs review (${r.review.length})
@@ -998,7 +1243,7 @@ function adminProducts() {
     <button class="block secondary" id="printLabels">🖨 Print barcode labels</button></div>
     <div class="label-sheet">${all.filter((p) => p.active).map((p) => `<div class="label"><div><b>${esc(p.name_si)}</b> · ${esc(p.name_en)}</div>
       ${code128svg(p.barcode)}<div class="small">${esc(p.barcode)}</div></div>`).join("")}</div>`;
-  const save = async (body) => { try { const b = await rpc("admin_save_product", body); b.fetched_at = Date.now(); S.boot = b; LS.set("boot", b); toast("Saved", "ok"); adminProducts(); } catch (e) { toast(e.message, "bad"); } };
+  const save = async (body) => { try { const b = await rpc("admin_save_product", body); setBoot(b); toast("Saved", "ok"); adminProducts(); } catch (e) { toast(e.message, "bad"); } };
   pane.querySelectorAll("form[data-id]").forEach((f) => {
     f.onsubmit = (e) => { e.preventDefault(); save({ id: +f.dataset.id, ...Object.fromEntries(new FormData(f)) }); };
     f.querySelector("[data-toggle]").onclick = (e) => save({ id: +f.dataset.id, ...Object.fromEntries(new FormData(f)), active: e.target.dataset.toggle === "1" });
@@ -1012,6 +1257,7 @@ function adminProducts() {
 
 // ================================================================ start
 async function start() {
+  if (S.boot) syncLocs();
   if ("serviceWorker" in navigator) {
     // Automatic update: a new version installs in the background, then the app reloads itself
     // (never in the middle of a save or while items are being entered).
