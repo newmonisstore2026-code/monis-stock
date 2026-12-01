@@ -347,6 +347,7 @@ function route() {
   if (navigator.onLine) setTimeout(syncAll, 0); // fresh balances from the server whenever a screen opens
   if (a === "move" && MOVES[b] && b !== "RECEIPT" && b !== "ADJUST") return viewMove(b);
   if (a === "receive" && ["MANAGER", "CASHIER"].includes(u.role)) return viewReceive();
+  if (a === "labels" && ["STOREKEEPER", "ADMIN"].includes(u.role)) return viewLabels();
   if (a === "entries") return viewEntries();
   if (a === "additem" && (u.role === "STOREKEEPER" || u.role === "ADMIN")) return viewAddItem();
   if (a === "admin" && u.role === "ADMIN") return viewAdmin(b || "report");
@@ -376,12 +377,12 @@ function balancesTable() {
 function viewHome() {
   const u = me(); const actions = [];
   if (u.role === "STOREKEEPER") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#move-TRANSFER", MOVES.TRANSFER.title],
-                                             ["#move-DISPATCH", MOVES.DISPATCH.title], ["#additem", ["Add new item", "අලුත් භාණ්ඩයක් එක් කරන්න"]]);
+                                             ["#move-DISPATCH", MOVES.DISPATCH.title], ["#additem", ["Add new item", "අලුත් භාණ්ඩයක් එක් කරන්න"]], ["#labels", ["Barcode labels (A4)", "බාර්කෝඩ් ලේබල (A4)"]]);
   if (u.role === "MANAGER") actions.push(["#move-COLLECTION", MOVES.COLLECTION.title], ["#move-DISPATCH", MOVES.DISPATCH.title],
                                          ["#receive", MOVES.RECEIPT.title]);
   if (u.role === "CASHIER") actions.push(["#receive", MOVES.RECEIPT.title]);
   if (u.role === "ADMIN") actions.push(["#admin-report", ["Reports", "වාර්තා"]], ["#admin-staff", ["Staff sign-ins", "කාර්ය මණ්ඩලය"]],
-                                       ["#admin-products", ["Products & barcodes", "භාණ්ඩ සහ බාර්කෝඩ්"]]);
+                                       ["#admin-products", ["Products & barcodes", "භාණ්ඩ සහ බාර්කෝඩ්"]], ["#labels", ["Barcode labels (A4)", "බාර්කෝඩ් ලේබල (A4)"]]);
   const draw = () => {
     const att = attentionCount() + (u.role === "ADMIN" ? (S.boot.review_count || 0) : 0);
     $app.innerHTML = `
@@ -798,6 +799,74 @@ function viewReceive() {
     };
   }
   wireScanner(onCode);
+}
+
+// ================================================================ A4 barcode label sheets (2.5in x 1in, 2 columns, 1 cm gap)
+const LABELS_PER_PAGE = 18; // 2 columns x 9 rows
+function viewLabels() {
+  const list = products();
+  const saved = LS.get("labelCopies", {});
+  const copies = {}; list.forEach((p) => (copies[p.id] = Math.max(0, parseInt(saved[p.id], 10) || 0)));
+  $app.innerHTML = `<div class="noprint"><a href="#home"><button class="secondary">← Back / ආපසු</button></a>
+    <h1>${bi(["Barcode labels (A4)", "බාර්කෝඩ් ලේබල (A4)"])}</h1>
+    <p class="small muted">Label 2.5 in × 1 in · 2 columns, 1 cm gap · ${LABELS_PER_PAGE} labels per A4 page. Print, or choose "Save as PDF" in the print screen.<br>
+      ලේබලය අඟල් 2.5 × 1 · තීරු 2යි, පරතරය සෙ.මී. 1 · A4 පිටුවකට ලේබල ${LABELS_PER_PAGE}.</p>
+    <div class="card"><div class="row" style="flex-wrap:wrap">
+      <button class="secondary" id="lbAll1">All items × 1 / සියල්ල</button>
+      <button class="secondary" id="lbAllPage">All items – full page</button>
+      <button class="secondary" id="lbClear">Clear / හිස් කරන්න</button></div>
+      <label style="display:flex;gap:10px;align-items:center;font-weight:400;margin-top:12px"><input type="checkbox" id="lbBorder" style="width:28px;min-height:28px" checked> Show cutting lines / කපන ඉරි</label></div>
+    <div class="card"><b>Items and copies / භාණ්ඩ සහ පිටපත් ගණන</b>
+      ${list.map((p) => `<div class="line" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)">
+        <div style="flex:1">${pname(p)}<div class="small muted">${esc(p.barcode)}</div></div>
+        <div class="qty" style="flex:0 0 auto"><button class="secondary" data-minus="${p.id}" style="flex:0 0 48px;min-height:48px">−</button>
+          <input type="number" inputmode="numeric" min="0" max="500" data-copies="${p.id}" value="${copies[p.id]}" style="width:72px;min-height:48px;font-size:20px">
+          <button class="secondary" data-plus="${p.id}" style="flex:0 0 48px;min-height:48px">+</button></div>
+        <button class="secondary" data-page="${p.id}" style="flex:0 0 auto;min-height:48px;padding:4px 10px;font-size:14px">Full page</button></div>`).join("")}</div>
+    <div id="lbSummary" class="card"></div>
+    <button class="block" id="lbPrint">🖨 Print / Save as PDF</button>
+    <h2>Preview / පෙරදසුන</h2></div>
+    <div id="labelSheets"></div>`;
+  const sheets = document.getElementById("labelSheets");
+  const draw = () => {
+    LS.set("labelCopies", copies);
+    $app.querySelectorAll("[data-copies]").forEach((i) => (i.value = copies[i.dataset.copies]));
+    const labels = []; list.forEach((p) => { for (let k = 0; k < copies[p.id]; k++) labels.push(p); });
+    const pages = Math.ceil(labels.length / LABELS_PER_PAGE);
+    document.getElementById("lbSummary").innerHTML = labels.length
+      ? `<b>${labels.length}</b> labels on <b>${pages}</b> A4 page${pages > 1 ? "s" : ""} / ලේබල ${labels.length} · පිටු ${pages}`
+      : `<span class="muted">Choose items above / ඉහළින් භාණ්ඩ තෝරන්න</span>`;
+    document.getElementById("lbPrint").disabled = !labels.length;
+    const border = document.getElementById("lbBorder").checked;
+    let html = "";
+    for (let pg = 0; pg < pages; pg++) {
+      html += `<div class="a4${border ? " cut" : ""}"><div class="a4grid">${labels.slice(pg * LABELS_PER_PAGE, (pg + 1) * LABELS_PER_PAGE).map((p) =>
+        `<div class="lbl"><div class="lbl-name"><b>${esc(p.name_si)}</b> · ${esc(p.name_en)}</div><div class="lbl-bc">${code128svg(p.barcode)}</div><div class="lbl-code">${esc(p.barcode)}</div></div>`).join("")}</div></div>`;
+    }
+    sheets.innerHTML = html;
+    fit();
+  };
+  const fit = () => { // shrink the A4 preview to the phone's width (printing always uses real size)
+    const w = Math.min(sheets.clientWidth || 360, 794);
+    sheets.style.setProperty("--zoom", (w / 794).toFixed(3));
+  };
+  window.addEventListener("resize", fit);
+  const set = (id, v) => { copies[id] = Math.max(0, Math.min(500, v | 0)); draw(); };
+  $app.querySelectorAll("[data-copies]").forEach((i) => (i.oninput = () => set(+i.dataset.copies, parseInt(i.value, 10) || 0)));
+  $app.querySelectorAll("[data-minus]").forEach((b) => (b.onclick = () => set(+b.dataset.minus, copies[b.dataset.minus] - 1)));
+  $app.querySelectorAll("[data-plus]").forEach((b) => (b.onclick = () => set(+b.dataset.plus, copies[b.dataset.plus] + 1)));
+  $app.querySelectorAll("[data-page]").forEach((b) => (b.onclick = () => { list.forEach((p) => (copies[p.id] = 0)); set(+b.dataset.page, LABELS_PER_PAGE); }));
+  document.getElementById("lbAll1").onclick = () => { list.forEach((p) => (copies[p.id] = 1)); draw(); };
+  document.getElementById("lbAllPage").onclick = () => { const n = Math.max(1, Math.floor(LABELS_PER_PAGE / Math.max(1, list.length))); list.forEach((p) => (copies[p.id] = n)); draw(); };
+  document.getElementById("lbClear").onclick = () => { list.forEach((p) => (copies[p.id] = 0)); draw(); };
+  document.getElementById("lbBorder").onchange = draw;
+  document.getElementById("lbPrint").onclick = () => {
+    document.body.classList.add("print-labels");
+    const done = () => document.body.classList.remove("print-labels");
+    window.addEventListener("afterprint", done, { once: true }); setTimeout(done, 60000);
+    try { window.print(); } catch (_) { toast("Printing is not available here", "bad"); done(); }
+  };
+  draw();
 }
 
 // ================================================================ admin
