@@ -1,0 +1,743 @@
+/* New Monis Bakery - Production & Stock Transfer PWA (v2)
+   Works offline: entries are kept on the phone and synced automatically.
+   Back end: Supabase (Auth + Postgres functions in supabase_setup.sql). */
+"use strict";
+
+// ================================================================ config & storage
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem("nm2_" + k); return v == null ? d : JSON.parse(v); } catch (_) { return d; } },
+  set(k, v) { try { localStorage.setItem("nm2_" + k, JSON.stringify(v)); return true; } catch (_) { return false; } },
+  del(k) { try { localStorage.removeItem("nm2_" + k); } catch (_) {} },
+};
+function cfg() {
+  const file = window.NM_CONFIG || {};
+  const over = LS.get("cfg", {});
+  return {
+    url: (file.SUPABASE_URL || over.url || "").replace(/\/+$/, ""),
+    key: file.SUPABASE_KEY || over.key || "",
+    emailBase: file.STAFF_EMAIL_BASE || over.emailBase || "",
+  };
+}
+const configured = () => { const c = cfg(); return !!(c.url && c.key && c.emailBase); };
+function usernameToEmail(u) {
+  u = String(u || "").trim().toLowerCase();
+  if (u.includes("@")) return u;
+  const [local, domain] = cfg().emailBase.split("@");
+  return `${local}+${u}@${domain}`;
+}
+
+// ================================================================ labels
+const $app = document.getElementById("app");
+const LOC = {
+  BAKERY: ["Bakery", "බේකරිය"],
+  PRODUCTION: ["Production Store (Main Store)", "නිෂ්පාදන ගබඩාව (ප්‍රධාන ගබඩාව)"],
+  MINI: ["Mini Store", "කුඩා ගබඩාව"],
+  SHOP: ["Shop", "සාප්පුව"],
+};
+const MOVES = {
+  PRODUCTION: { title: ["Production intake", "නිෂ්පාදන ඇතුළත් කිරීම"], from: "BAKERY", to: "PRODUCTION",
+                qty: ["Finished pieces received", "ලැබුණු නිමි කෑලි ගණන"], role: "STOREKEEPER" },
+  TRANSFER:   { title: ["Send to Mini Store", "කුඩා ගබඩාවට යැවීම"], from: "PRODUCTION", to: "MINI",
+                qty: ["Quantity sent", "යවන ප්‍රමාණය"], role: "STOREKEEPER" },
+  COLLECTION: { title: ["Collect for Shop", "සාප්පුවට ලබා ගැනීම"], from: "MINI", to: "SHOP",
+                qty: ["Quantity physically collected", "ගණන් කර ගත් සැබෑ ප්‍රමාණය"], role: "MANAGER", note: true },
+};
+const ROLE = { PENDING: ["Waiting for approval", "අනුමැතිය බලාපොරොත්තුවෙන්"], STOREKEEPER: ["Storekeeper", "ගබඩා භාරකරු"],
+               MANAGER: ["Manager", "කළමනාකරු"], ADMIN: ["Owner / Admin", "හිමිකරු / පරිපාලක"] };
+const STATUS = {
+  pending:   ["Pending – will sync", "සමමුහුර්ත වීමට ඇත"],
+  synced:    ["Synced ✓", "සමමුහුර්තයි ✓"],
+  review:    ["Needs attention – Admin review", "අවධානය අවශ්‍යයි – පරිපාලක සමාලෝචනය"],
+  attention: ["Needs attention", "අවධානය අවශ්‍යයි"],
+  cancelled: ["Cancelled by Admin", "පරිපාලක විසින් අවලංගු කළා"],
+};
+
+// ================================================================ utils
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const bi = (p) => `${esc(p[0])}<span class="si">${esc(p[1])}</span>`;
+const pname = (p) => `<b>${esc(p.name_si)}</b> / ${esc(p.name_en)}`;
+function uuid() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+const LKFMT = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Colombo", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
+  const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
+}
+const todayLk = () => lkTime(Date.now()).slice(0, 10);
+let toastTimer;
+function toast(msg, kind = "info", ms = 3500) {
+  const t = document.getElementById("toast"); t.className = kind; t.textContent = msg;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.className = ""), ms);
+}
+
+// ================================================================ Supabase client (fetch only)
+class NetError extends Error { constructor(m) { super(m); this.network = true; } }
+class AuthError extends Error { constructor(m) { super(m); this.auth = true; } }
+class ApiError extends Error { constructor(m, status) { super(m); this.status = status; } }
+
+async function http(path, opts = {}, timeoutMs = 15000) {
+  const c = cfg();
+  const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(c.url + path, { ...opts, signal: ctl.signal,
+      headers: { apikey: c.key, "Content-Type": "application/json", ...(opts.headers || {}) } });
+  } catch (_) { throw new NetError("No internet connection"); }
+  finally { clearTimeout(tm); }
+  let data = null; try { data = await res.json(); } catch (_) {}
+  return { res, data };
+}
+const session = () => LS.get("session", null);
+function saveSession(s) {
+  LS.set("session", { access_token: s.access_token, refresh_token: s.refresh_token,
+    expires_at: s.expires_at || Math.floor(Date.now() / 1000) + (s.expires_in || 3600), user_id: s.user && s.user.id });
+}
+function authMsg(d) {
+  const m = (d && (d.msg || d.error_description || d.message || d.error)) || "Sign-in failed";
+  if (/invalid login credentials/i.test(m)) return "Wrong username or password / පරිශීලක නාමය හෝ මුරපදය වැරදියි";
+  if (/already registered|already exists/i.test(m)) return "That username is already taken";
+  return m;
+}
+async function signIn(username, password) {
+  const { res, data } = await http("/auth/v1/token?grant_type=password", { method: "POST",
+    body: JSON.stringify({ email: usernameToEmail(username), password }) });
+  if (!res.ok) throw new ApiError(authMsg(data), res.status);
+  saveSession(data);
+}
+async function signUp(username, fullName, password) {
+  const { res, data } = await http("/auth/v1/signup", { method: "POST",
+    body: JSON.stringify({ email: usernameToEmail(username), password, data: { username: username.trim().toLowerCase(), full_name: fullName } }) });
+  if (!res.ok) throw new ApiError(authMsg(data), res.status);
+  if (!data.access_token) throw new ApiError("Account created, but email confirmation is ON in Supabase. Turn off 'Confirm email' (see setup guide), then sign in.");
+  saveSession(data);
+}
+let refreshing = null;
+async function refreshSession() {
+  const s = session(); if (!s) throw new AuthError("Please sign in");
+  if (!refreshing) refreshing = (async () => {
+    const { res, data } = await http("/auth/v1/token?grant_type=refresh_token", { method: "POST",
+      body: JSON.stringify({ refresh_token: s.refresh_token }) });
+    if (!res.ok) { if (res.status >= 500) throw new NetError("Server busy"); throw new AuthError("Please sign in again"); }
+    saveSession(data);
+  })().finally(() => (refreshing = null));
+  return refreshing;
+}
+async function rpc(fn, p = {}) {
+  let s = session(); if (!s) throw new AuthError("Please sign in");
+  if (s.expires_at && s.expires_at - 60 < Date.now() / 1000) { await refreshSession(); s = session(); }
+  const call = () => http("/rest/v1/rpc/" + fn, { method: "POST", headers: { Authorization: "Bearer " + session().access_token },
+    body: JSON.stringify({ p }) });
+  let { res, data } = await call();
+  if (res.status === 401) { await refreshSession(); ({ res, data } = await call()); }
+  if (res.status === 401) throw new AuthError("Please sign in again");
+  if (!res.ok) {
+    const m = (data && (data.message || data.msg)) || "Server error " + res.status;
+    if (res.status >= 500) throw new NetError(m);
+    if (/^NOT_SIGNED_IN/.test(m)) throw new AuthError("Please sign in again");
+    throw new ApiError(m.replace(/^[A-Z_]+: /, ""), res.status);
+  }
+  return data;
+}
+
+// ================================================================ app state
+const S = {
+  boot: LS.get("boot", null),            // last data from server: me, products, balances, ...
+  queue: LS.get("queue", []),            // entries saved on this phone
+  online: navigator.onLine,
+  syncing: false,
+  needSignIn: false,
+};
+const me = () => S.boot && S.boot.me;
+const saveQueue = () => { if (!LS.set("queue", S.queue)) toast("Phone storage is full - entries may not be kept!", "bad", 8000); };
+const products = () => ((S.boot && S.boot.products) || []).filter((p) => p.active);
+const productByBarcode = (code) => products().find((p) => p.barcode === String(code).trim());
+const productById = (id) => ((S.boot && S.boot.products) || []).find((p) => p.id === id);
+
+function effect(entry) { const m = MOVES[entry.type]; return { from: m.from === "BAKERY" ? null : m.from, to: m.to }; }
+// Balances = last server balances + entries on this phone that have not synced yet.
+function projectedBalances() {
+  const b = JSON.parse(JSON.stringify((S.boot && S.boot.balances) || {}));
+  for (const e of S.queue) {
+    if (e.status !== "pending") continue;
+    const { from, to } = effect(e);
+    for (const it of e.items) {
+      const k = String(it.product_id); b[k] = b[k] || { PRODUCTION: 0, MINI: 0, SHOP: 0 };
+      if (from) b[k][from] -= it.qty; b[k][to] += it.qty;
+    }
+  }
+  return b;
+}
+const pendingCount = () => S.queue.filter((e) => e.status === "pending").length;
+const attentionCount = () => S.queue.filter((e) => e.status === "attention" || e.status === "review").length;
+
+async function refreshBoot() {
+  const b = await rpc("app_bootstrap", {});
+  b.fetched_at = Date.now();
+  S.boot = b; LS.set("boot", b);
+  return b;
+}
+
+// ================================================================ sync engine
+async function syncEntry(e) {
+  e.tries = (e.tries || 0) + 1; e.last_try = Date.now();
+  let r;
+  try {
+    r = await rpc("post_movement", { request_id: e.rid, type: e.type, note: e.note, saved_at: e.saved_at,
+      offline: !!e.offline, items: e.items.map((i) => ({ product_id: i.product_id, qty: i.qty })) });
+  } catch (err) {
+    if (err.network) { e.offline = true; e.message = "Waiting for internet"; return "net"; }
+    if (err.auth) { S.needSignIn = true; e.message = "Sign in again to sync"; return "auth"; }
+    e.status = "attention"; e.message = err.message; return "done";
+  }
+  if (r.status === "REJECTED") {
+    e.status = "attention"; e.shortages = r.shortages;
+    e.message = "Not enough stock: " + r.shortages.map((x) => `${x.name_en} requested ${x.requested}, available ${x.available}`).join("; ");
+    return "done";
+  }
+  e.movement = r.movement; e.duplicate = !!r.duplicate; e.synced_at = Date.now(); e.shortages = r.shortages || null;
+  if (r.status === "POSTED") {
+    e.status = "synced"; e.message = r.duplicate ? "Already on server – counted once" : "";
+    // apply to cached balances at once, so the screen is right before the next refresh
+    const bal = (S.boot && S.boot.balances) || {}; const { from, to } = effect(e);
+    if (!r.duplicate) for (const it of r.movement.items) {
+      const k = String(it.product_id); bal[k] = bal[k] || { PRODUCTION: 0, MINI: 0, SHOP: 0 };
+      if (from) bal[k][from] -= it.qty; bal[k][to] += it.qty;
+    }
+  } else if (r.status === "REVIEW") {
+    e.status = "review";
+    e.message = "Stock was already used by another device. Kept for Admin review – not added to balances. " + (r.movement.review_reason || "");
+  } else if (r.status === "CANCELLED") {
+    e.status = "cancelled"; e.message = "Cancelled by Admin";
+  }
+  return "done";
+}
+
+// Only one sync runs at a time; a request during a sync makes it go round once more.
+function syncAll() {
+  if (!configured()) return Promise.resolve();
+  if (S.syncing) { S.again = true; return S.syncPromise; }
+  S.syncing = true;
+  S.syncPromise = (async () => {
+    try { do { S.again = false; await syncOnce(); } while (S.again); }
+    finally { S.syncing = false; renderNet(); }
+  })();
+  return S.syncPromise;
+}
+async function syncOnce() {
+  const run = async () => {
+    S.queue = LS.get("queue", S.queue); // another tab may have changed it
+    const uid = session() && session().user_id;
+    let changed = false;
+    for (const e of S.queue) {
+      if (e.status !== "pending" || e.user_id !== uid) continue;
+      const out = await syncEntry(e); changed = true; saveQueue();
+      if (out === "net" || out === "auth") break;
+    }
+    if (navigator.onLine && session() && !S.needSignIn) {
+      try { await refreshBoot(); S.online = true; changed = true; }
+      catch (err) { if (err.network) S.online = false; if (err.auth) S.needSignIn = true; }
+    }
+    if (changed) onDataChanged();
+  };
+  if (navigator.locks) await navigator.locks.request("nm-sync", run); else await run();
+}
+window.addEventListener("online", () => { S.online = true; renderNet(); syncAll(); });
+window.addEventListener("offline", () => { S.online = false; renderNet(); });
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") syncAll(); });
+setInterval(() => { if (document.visibilityState === "visible") syncAll(); }, 15000);
+
+function renderNet() {
+  const n = document.getElementById("netbar"); const p = pendingCount(); const a = attentionCount();
+  if (S.needSignIn && p) { n.className = "netbar bad"; n.innerHTML = `${p} entr${p > 1 ? "ies" : "y"} waiting – please sign in again to sync`; }
+  else if (!navigator.onLine || !S.online) { n.className = "netbar off"; n.innerHTML = `📴 Offline – saving on this phone${p ? ` · ${p} pending` : ""}<br><span class="small">අන්තර්ජාලය නැත – දුරකථනයේ සුරැකේ</span>`; }
+  else if (p) { n.className = "netbar wait"; n.innerHTML = `⏳ ${p} pending – syncing… / සමමුහුර්ත වෙමින්`; }
+  else if (a) { n.className = "netbar bad"; n.innerHTML = `⚠ ${a} entr${a > 1 ? "ies need" : "y needs"} attention – open "My entries"`; }
+  else { n.className = "netbar"; n.innerHTML = ""; }
+}
+let onDataChanged = () => { renderNet(); };
+
+// ================================================================ auth screens
+function renderWho() {
+  const w = document.getElementById("whoami"); const u = me();
+  if (!u || !session()) { w.innerHTML = ""; return; }
+  w.innerHTML = `${esc(u.full_name)}<br><span class="small">${esc(ROLE[u.role][0])}</span> <button id="btnOut">Sign out</button>`;
+  document.getElementById("btnOut").onclick = signOut;
+}
+function signOut() {
+  const mine = S.queue.filter((e) => e.status === "pending" && e.user_id === (session() || {}).user_id).length;
+  if (mine && !document.getElementById("confirmOut")) {
+    $app.insertAdjacentHTML("afterbegin", `<div class="card" id="confirmOut" style="background:#fde3e1"><b>${mine} of your entries have not synced yet.</b>
+      They stay on this phone and will sync when you sign in again.<br><button class="danger block" id="outYes">Sign out anyway</button></div>`);
+    document.getElementById("outYes").onclick = doSignOut; window.scrollTo(0, 0); return;
+  }
+  doSignOut();
+}
+function doSignOut() {
+  stopCamera();
+  const s = session();
+  if (s && navigator.onLine) http("/auth/v1/logout", { method: "POST", headers: { Authorization: "Bearer " + s.access_token } }).catch(() => {});
+  LS.del("session"); S.boot = null; LS.del("boot"); S.needSignIn = false;
+  location.hash = ""; route();
+}
+
+function viewSetup() {
+  const c = cfg();
+  $app.innerHTML = `<div class="card"><h1>First-time setup<span class="si">පළමු සැකසුම</span></h1>
+    <p class="small muted">Only needed if config.js was not filled in. Each phone that opens this link needs these once.</p>
+    <form id="f"><label>Supabase Project URL</label><input name="url" value="${esc(c.url)}" placeholder="https://xxxx.supabase.co" required>
+    <label>Publishable / anon key</label><input name="key" value="${esc(c.key)}" required>
+    <label>Owner's Gmail (for staff usernames)</label><input name="emailBase" type="email" value="${esc(c.emailBase)}" placeholder="yourname@gmail.com" required>
+    <button class="block">Save</button></form></div>`;
+  const f = document.getElementById("f");
+  f.onsubmit = (e) => { e.preventDefault(); LS.set("cfg", { url: f.url.value.trim(), key: f.key.value.trim(), emailBase: f.emailBase.value.trim() }); route(); };
+}
+
+function viewLogin(mode) {
+  const signup = mode === "signup";
+  $app.innerHTML = `<div class="card">
+    <h1>${signup ? bi(["Create staff sign-in", "කාර්ය මණ්ඩල ගිණුමක් සාදන්න"]) : bi(["Sign in", "පුරන්න"])}</h1>
+    ${!navigator.onLine ? `<p class="err">You are offline. Signing in needs internet the first time.</p>` : ""}
+    <form id="f">
+      ${signup ? `<label>Your full name / සම්පූර්ණ නම</label><input name="n" required maxlength="80">` : ""}
+      <label>Username / පරිශීලක නාමය</label>
+      <input name="u" autocomplete="username" autocapitalize="none" pattern="[A-Za-z0-9._\\-]{3,30}" title="3-30 letters or numbers, no spaces" required>
+      <label>Password / මුරපදය</label><input name="p" type="password" minlength="6" autocomplete="${signup ? "new-password" : "current-password"}" required>
+      <button class="block">${signup ? "Create / සාදන්න" : "Sign in / පුරන්න"}</button>
+      <p id="err" class="err"></p>
+    </form>
+    <button class="block ghost" id="swap">${signup ? "I already have a sign-in" : "New staff member? Create your sign-in"}</button>
+    ${signup ? `<p class="small muted">After you create it, the Admin must give you a role (Storekeeper or Manager). The very first account becomes the Admin.</p>` : ""}
+  </div>`;
+  const f = document.getElementById("f");
+  document.getElementById("swap").onclick = () => viewLogin(signup ? "login" : "signup");
+  f.onsubmit = async (e) => {
+    e.preventDefault(); const btn = f.querySelector("button"); btn.disabled = true;
+    try {
+      if (signup) await signUp(f.u.value, f.n.value.trim(), f.p.value); else await signIn(f.u.value, f.p.value);
+      S.needSignIn = false; await refreshBoot(); location.hash = "#home"; route(); syncAll();
+    } catch (er) { document.getElementById("err").textContent = er.network ? "No internet – try again when online" : er.message; }
+    finally { btn.disabled = false; }
+  };
+}
+
+// ================================================================ router
+function route() {
+  stopCamera(); renderWho(); renderNet();
+  if (!configured()) return viewSetup();
+  if (!session() || !S.boot) return viewLogin("login");
+  if (S.needSignIn) return viewLogin("login");
+  const u = me();
+  if (u.role === "PENDING") return viewPending();
+  const [a, b] = (location.hash.slice(1) || "home").split("-");
+  onDataChanged = () => { renderNet(); };
+  if (navigator.onLine) setTimeout(syncAll, 0); // fresh balances from the server whenever a screen opens
+  if (a === "move" && MOVES[b]) return viewMove(b);
+  if (a === "entries") return viewEntries();
+  if (a === "admin" && u.role === "ADMIN") return viewAdmin(b || "report");
+  return viewHome();
+}
+window.addEventListener("hashchange", route);
+
+function viewPending() {
+  $app.innerHTML = `<div class="card"><h1>${bi(["Waiting for approval", "අනුමැතිය බලාපොරොත්තුවෙන්"])}</h1>
+    <p>Hello ${esc(me().full_name)}. Ask the Admin to open <b>Staff</b> and give you a role.</p>
+    <button class="block" id="chk">Check again / නැවත පරීක්ෂා කරන්න</button></div>`;
+  document.getElementById("chk").onclick = async () => {
+    try { await refreshBoot(); route(); } catch (e) { toast(e.network ? "No internet" : e.message, "bad"); }
+  };
+}
+
+// ================================================================ home
+function balancesTable() {
+  const b = projectedBalances(); const locs = ["PRODUCTION", "MINI", "SHOP"];
+  return `<div class="scroll"><table>
+    <tr><th>Product / භාණ්ඩය</th>${locs.map((l) => `<th class="n">${esc(LOC[l][0])}<span class="si">${esc(LOC[l][1])}</span></th>`).join("")}</tr>
+    ${products().map((p) => `<tr><td>${pname(p)}<div class="small muted">${esc(p.barcode)}</div></td>
+      ${locs.map((l) => `<td class="n"><b>${(b[p.id] || {})[l] ?? 0}</b></td>`).join("")}</tr>`).join("")}
+  </table></div>
+  <p class="small muted">Server balances as of ${S.boot.fetched_at ? esc(lkTime(S.boot.fetched_at)) : "—"} (Sri Lanka time)${pendingCount() ? ", plus entries pending on this phone" : ""}.</p>`;
+}
+function viewHome() {
+  const u = me(); const actions = [];
+  if (u.role === "STOREKEEPER") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#move-TRANSFER", MOVES.TRANSFER.title]);
+  if (u.role === "MANAGER") actions.push(["#move-COLLECTION", MOVES.COLLECTION.title]);
+  if (u.role === "ADMIN") actions.push(["#admin-report", ["Reports", "වාර්තා"]], ["#admin-staff", ["Staff sign-ins", "කාර්ය මණ්ඩලය"]],
+                                       ["#admin-products", ["Products & barcodes", "භාණ්ඩ සහ බාර්කෝඩ්"]]);
+  const draw = () => {
+    const att = attentionCount() + (u.role === "ADMIN" ? (S.boot.review_count || 0) : 0);
+    $app.innerHTML = `
+      <h1>Hello, ${esc(u.full_name)}<span class="si">${esc(ROLE[u.role][1])}</span></h1>
+      ${actions.map(([h, t]) => `<a href="${h}"><button class="bigbtn">${bi(t)}</button></a>`).join("")}
+      <div class="card"><div class="row"><h2 style="margin:0">Stock balances<span class="si">තොග ශේෂ</span></h2>
+        <button class="secondary" id="refresh" style="flex:0 0 auto">↻</button></div>${balancesTable()}</div>
+      <a href="#entries"><button class="bigbtn secondary">${bi(["My entries", "මගේ සටහන්"])}
+        ${pendingCount() ? `<span class="badge" style="background:#d89b1d">${pendingCount()}</span>` : ""}${att ? `<span class="badge">${att}</span>` : ""}</button></a>`;
+    document.getElementById("refresh").onclick = async () => {
+      try { await refreshBoot(); draw(); toast("Updated", "ok", 1200); } catch (e) { toast(e.network ? "Offline – showing saved balances" : e.message, "bad"); }
+    };
+  };
+  onDataChanged = () => { renderNet(); if (location.hash.slice(1) === "home" || !location.hash) draw(); };
+  draw();
+}
+
+// ================================================================ scanner
+let camStream = null, camTimer = null;
+function stopCamera() {
+  if (camTimer) { clearTimeout(camTimer); camTimer = null; }
+  if (camStream) { camStream.getTracks().forEach((t) => t.stop()); camStream = null; }
+  const box = document.getElementById("cam"); if (box) box.innerHTML = "";
+}
+let detector = null;
+async function getDetector() {
+  if (!("BarcodeDetector" in window)) return null;
+  if (!detector) {
+    const want = ["code_128", "ean_13", "ean_8", "upc_a", "upc_e", "code_39", "itf", "qr_code"];
+    let sup = want; try { sup = await BarcodeDetector.getSupportedFormats(); } catch (_) {}
+    detector = new BarcodeDetector({ formats: want.filter((f) => sup.includes(f)) });
+  }
+  return detector;
+}
+async function startCamera(onCode) {
+  const det = await getDetector();
+  if (!det) { toast("This browser cannot read barcodes. Use Chrome on Android, or type the code.", "bad", 6000); return; }
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 } }, audio: false });
+  } catch (e) { toast("Camera not allowed: " + e.message + ". Allow camera for this site in Chrome settings.", "bad", 7000); return; }
+  const box = document.getElementById("cam");
+  box.innerHTML = `<div class="camera"><video playsinline muted></video><div class="aim"></div></div>
+    <button class="block secondary" id="camStop">Stop camera / කැමරාව නවත්වන්න</button>`;
+  document.getElementById("camStop").onclick = stopCamera;
+  const v = box.querySelector("video"); v.srcObject = camStream; await v.play().catch(() => {});
+  const tick = async () => {
+    if (!camStream) return;
+    try {
+      const f = await det.detect(v);
+      if (f.length) { if (navigator.vibrate) navigator.vibrate(80); const code = f[0].rawValue; stopCamera(); onCode(code); return; }
+    } catch (_) {}
+    camTimer = setTimeout(tick, 150);
+  };
+  tick();
+}
+async function decodePhoto(file, onCode) {
+  const det = await getDetector();
+  if (!det) { toast("This browser cannot read barcodes – type the code instead.", "bad"); return; }
+  try {
+    const img = await createImageBitmap(file); const f = await det.detect(img);
+    if (f.length) onCode(f[0].rawValue); else toast("No barcode found in the photo – try again closer", "bad");
+  } catch (e) { toast("Could not read photo: " + e.message, "bad"); }
+}
+function scannerHtml() {
+  return `<label>Scan barcode / බාර්කෝඩ් ස්කෑන් කරන්න</label>
+    <button class="block" id="camBtn">📷 Scan with camera / කැමරාවෙන් ස්කෑන්</button><div id="cam"></div>
+    <div class="row"><input id="code" autocomplete="off" autocapitalize="characters" placeholder="or type / Bluetooth scanner">
+      <button id="lookup" style="flex:0 0 auto">OK</button></div>
+    <label class="small muted" style="font-weight:400"><u id="photoLink">Camera not working? Take a photo of the barcode</u>
+      <input type="file" id="photo" accept="image/*" capture="environment"></label>`;
+}
+function wireScanner(onCode) {
+  const inp = document.getElementById("code");
+  const go = () => { const c = inp.value.trim(); if (c) { inp.value = ""; onCode(c); } };
+  document.getElementById("lookup").onclick = go;
+  inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); go(); } });
+  document.getElementById("camBtn").onclick = () => startCamera(onCode);
+  const ph = document.getElementById("photo");
+  ph.onchange = () => { if (ph.files[0]) decodePhoto(ph.files[0], onCode); ph.value = ""; };
+}
+
+// ================================================================ stock movement screen
+function viewMove(type) {
+  const M = MOVES[type];
+  if (me().role !== M.role) { $app.innerHTML = `<p class="err">Not allowed for your role.</p>`; return; }
+  const st = { lines: [], confirming: false, saving: false };
+  $app.innerHTML = `
+    <a href="#home"><button class="secondary">← Back / ආපසු</button></a>
+    <h1>${bi(M.title)}</h1>
+    <p class="muted">${esc(LOC[M.from][0])} → <b>${esc(LOC[M.to][0])}</b><br><span class="small">${esc(LOC[M.from][1])} → ${esc(LOC[M.to][1])}</span></p>
+    ${M.from !== "BAKERY" ? `<div class="card" id="srcBal"></div>` : ""}
+    <div class="card">${scannerHtml()}<div id="found"></div></div>
+    <div class="card"><h2 style="margin-top:0">Items to save<span class="si">සුරැකීමට ඇති භාණ්ඩ</span></h2>
+      <div class="lines" id="lines"></div>
+      ${M.note ? `<label>Collection note / ලබා ගැනීමේ සටහන *</label><textarea id="note" maxlength="500" placeholder="e.g. For evening counter"></textarea>`
+               : `<label>Note (optional) / සටහන</label><input id="note" maxlength="500">`}
+      <div id="confirm"></div>
+      <button class="block" id="save" disabled>Save / සුරකින්න</button>
+      <p class="small muted">Your name and the Sri Lanka date & time are recorded automatically. Works without internet.</p>
+    </div>`;
+
+  const available = (pid) => {
+    if (M.from === "BAKERY") return null;
+    const b = projectedBalances()[pid] || {}; const inList = st.lines.filter((l) => l.product.id === pid).reduce((a, l) => a + l.qty, 0);
+    return (b[M.from] || 0) - inList;
+  };
+  const drawSrc = () => {
+    const av = document.getElementById("avail"); if (av) av.textContent = available(+av.dataset.pid);
+    const el = document.getElementById("srcBal"); if (!el) return;
+    el.innerHTML = `<b>${esc(LOC[M.from][0])} now / දැනට</b>
+      ${products().map((p) => `<div class="line" style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)">
+        <span>${pname(p)}</span><b>${available(p.id)}</b></div>`).join("")}`;
+  };
+  drawSrc();
+  onDataChanged = () => { renderNet(); drawSrc(); };
+
+  function onCode(code) {
+    const f = document.getElementById("found");
+    const p = productByBarcode(code);
+    if (!p) { f.innerHTML = `<p class="err">No product has barcode "${esc(code)}". / මෙම බාර්කෝඩ් එකට භාණ්ඩයක් නැත.</p>`; return; }
+    const av = available(p.id);
+    f.innerHTML = `<div class="card found">
+      <div style="font-size:22px">${pname(p)}</div><div class="small muted">Barcode ${esc(p.barcode)}</div>
+      ${av === null ? "" : `<p>Available at ${esc(LOC[M.from][0])}: <b id="avail" data-pid="${p.id}">${av}</b> <span class="small muted">(තිබෙන)</span></p>`}
+      <label>${bi(M.qty)}</label>
+      <div class="qty"><button class="secondary" id="minus">−</button>
+        <input id="qty" type="number" inputmode="numeric" min="1" step="1" pattern="[0-9]*">
+        <button class="secondary" id="plus">+</button></div>
+      <p id="qerr" class="err"></p>
+      <button class="block" id="add">Add / එක් කරන්න</button></div>`;
+    const q = document.getElementById("qty"); q.focus();
+    document.getElementById("minus").onclick = () => (q.value = Math.max(1, (+q.value || 1) - 1));
+    document.getElementById("plus").onclick = () => (q.value = (+q.value || 0) + 1);
+    const add = () => {
+      const n = Number(q.value); const qe = document.getElementById("qerr");
+      if (!Number.isInteger(n) || n < 1 || n > 100000) { qe.textContent = "Enter a whole number, 1 or more"; return; }
+      const avNow = available(p.id);
+      if (avNow !== null && n > avNow) { qe.textContent = `Only ${avNow} available – you cannot take more / ${avNow} ක් පමණි`; return; }
+      st.lines.push({ product: p, qty: n }); f.innerHTML = ""; drawLines(); drawSrc();
+      toast(`${p.name_en}: ${n} added`, "ok", 1200);
+    };
+    document.getElementById("add").onclick = add;
+    q.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } });
+  }
+  wireScanner(onCode);
+
+  function drawLines() {
+    st.confirming = false; document.getElementById("confirm").innerHTML = "";
+    const el = document.getElementById("lines");
+    el.innerHTML = st.lines.length ? st.lines.map((l, i) => `<div class="line"><div>${pname(l.product)}</div>
+      <div><b>${l.qty}</b> <button class="secondary" data-i="${i}">✕</button></div></div>`).join("")
+      : `<p class="muted">Nothing scanned yet / තවම ස්කෑන් කර නැත</p>`;
+    el.querySelectorAll("button[data-i]").forEach((b) => (b.onclick = () => { st.lines.splice(+b.dataset.i, 1); drawLines(); drawSrc(); }));
+    const s = document.getElementById("save"); s.disabled = !st.lines.length; s.textContent = "Save / සුරකින්න";
+  }
+  drawLines();
+
+  document.getElementById("save").onclick = async () => {
+    const note = document.getElementById("note").value.trim();
+    if (M.note && !note) { toast("Please write a collection note / සටහනක් ලියන්න", "bad"); document.getElementById("note").focus(); return; }
+    const btn = document.getElementById("save");
+    if (!st.confirming) {
+      st.confirming = true;
+      document.getElementById("confirm").innerHTML = `<div class="card" style="background:#fff8ec"><b>Please confirm / තහවුරු කරන්න</b><br>
+        ${esc(LOC[M.from][0])} → ${esc(LOC[M.to][0])}<br>
+        ${st.lines.map((l) => `${esc(l.product.name_en)} (${esc(l.product.name_si)}): <b>${l.qty}</b>`).join("<br>")}
+        ${note ? `<br>Note: ${esc(note)}` : ""}</div>`;
+      btn.textContent = "Confirm & save / තහවුරු කර සුරකින්න"; return;
+    }
+    if (st.saving) return; st.saving = true; btn.disabled = true;
+    // 1) keep it on the phone first - nothing is lost if the app closes now
+    const now = new Date();
+    let entry = { rid: uuid(), type, note, saved_at: now.toISOString(), saved_lk: lkTime(now),
+      user_id: session().user_id, user_name: me().full_name, offline: !navigator.onLine, status: "pending",
+      items: st.lines.reduce((acc, l) => { const x = acc.find((a) => a.product_id === l.product.id);
+        if (x) x.qty += l.qty; else acc.push({ product_id: l.product.id, barcode: l.product.barcode, name_en: l.product.name_en, name_si: l.product.name_si, qty: l.qty });
+        return acc; }, []) };
+    S.queue.unshift(entry); saveQueue();
+    st.lines = []; document.getElementById("note").value = ""; drawLines(); drawSrc();
+    // 2) try to send it now (through the single sync queue)
+    if (navigator.onLine) await syncAll();
+    entry = S.queue.find((x) => x.rid === entry.rid) || entry;
+    st.saving = false; renderNet(); drawSrc();
+    const msg = { pending: ["Saved on phone – will sync when online", "info"], synced: ["Saved ✓ / සුරැකිණි", "ok"],
+                  attention: [entry.message, "bad"], review: [entry.message, "bad"] }[entry.status];
+    toast(msg[0], msg[1], 6000);
+    const r = document.createElement("div"); r.innerHTML = `<h2>Last entry<span class="si">අවසන් සටහන</span></h2>${entryCard(entry)}`;
+    const old = document.getElementById("lastEntry"); if (old) old.remove(); r.id = "lastEntry"; $app.appendChild(r);
+    wireEntryActions(r); r.scrollIntoView({ behavior: "smooth" });
+  };
+}
+
+// ================================================================ my entries
+function entryCard(e) {
+  const m = e.movement; const t = MOVES[e.type];
+  return `<div class="card entry ${e.status}" data-rid="${esc(e.rid)}">
+    <div class="row"><span><span class="pill ${e.type}">${esc(t.title[0])}</span></span>
+      <span style="text-align:right"><span class="st ${e.status}">${esc(STATUS[e.status][0])}</span></span></div>
+    <div class="small muted">${esc(STATUS[e.status][1])}</div>
+    <div style="margin-top:6px">${esc(LOC[t.from][0])} → <b>${esc(LOC[t.to][0])}</b></div>
+    ${(m ? m.items : e.items).map((i) => `<div style="display:flex;justify-content:space-between"><span>${esc(i.name_si)} / ${esc(i.name_en)}</span><b>${i.qty}</b></div>`).join("")}
+    <div class="small" style="margin-top:6px">👤 <b>${esc(e.user_name)}</b><br>🕒 Saved ${esc(e.saved_lk)} <span class="muted">Sri Lanka time</span>
+      ${m && m.received_at_lk && e.offline ? `<br>☁ Reached server ${esc(m.received_at_lk)}` : ""}
+      ${e.note ? `<br>📝 ${esc(e.note)}` : ""}${m ? `<br><span class="muted">Server record #${m.id}</span>` : ""}</div>
+    ${e.message ? `<p class="${e.status === "synced" ? "small muted" : "err"}">${esc(e.message)}</p>` : ""}
+    ${e.status === "attention" ? `<div class="row"><button class="secondary" data-act="edit">Fix quantity</button><button class="danger" data-act="discard">Discard</button></div>` : ""}
+    ${e.status === "pending" && e.user_id !== (session() || {}).user_id ? `<p class="small err">Waiting for ${esc(e.user_name)} to sign in on this phone.</p>` : ""}
+  </div>`;
+}
+function wireEntryActions(root) {
+  root.querySelectorAll("[data-act]").forEach((b) => (b.onclick = () => {
+    const rid = b.closest("[data-rid]").dataset.rid; const e = S.queue.find((x) => x.rid === rid); if (!e) return;
+    if (b.dataset.act === "discard") {
+      S.queue = S.queue.filter((x) => x.rid !== rid); saveQueue(); toast("Discarded – nothing was posted", "info"); route();
+    } else { // fix quantities to what is available, then retry (same entry ID - still counted once)
+      const card = b.closest("[data-rid]");
+      card.insertAdjacentHTML("beforeend", `<div class="card">${e.items.map((i, k) => {
+        const s = (e.shortages || []).find((x) => x.product_id === i.product_id);
+        return `<label>${esc(i.name_en)}${s ? ` (available ${s.available})` : ""}</label><input type="number" inputmode="numeric" min="0" data-k="${k}" value="${s ? s.available : i.qty}">`;
+      }).join("")}<button class="block" data-fix>Save again</button></div>`);
+      card.querySelector("[data-fix]").onclick = async () => {
+        card.querySelectorAll("input[data-k]").forEach((inp) => (e.items[+inp.dataset.k].qty = Math.max(0, parseInt(inp.value, 10) || 0)));
+        e.items = e.items.filter((i) => i.qty > 0);
+        if (!e.items.length) { S.queue = S.queue.filter((x) => x.rid !== rid); saveQueue(); route(); return; }
+        e.status = "pending"; e.message = ""; e.offline = false; saveQueue(); await syncAll(); route();
+      };
+    }
+  }));
+}
+function viewEntries() {
+  const draw = () => {
+    const uid = (session() || {}).user_id;
+    const list = S.queue.filter((e) => me().role === "ADMIN" || e.user_id === uid || e.status === "pending");
+    const counts = (s) => list.filter((e) => e.status === s).length;
+    $app.innerHTML = `<a href="#home"><button class="secondary">← Back</button></a>
+      <h1>My entries on this phone<span class="si">මෙම දුරකථනයේ සටහන්</span></h1>
+      <p><span class="st pending">${counts("pending")} pending</span> <span class="st synced">${counts("synced")} synced</span>
+         <span class="st attention">${counts("attention") + counts("review")} need attention</span></p>
+      <button class="block" id="syncNow">↻ Sync now / දැන් සමමුහුර්ත කරන්න</button>
+      ${list.length ? list.map(entryCard).join("") : `<p class="muted">No entries yet.</p>`}
+      ${counts("synced") > 20 ? `<button class="block ghost" id="clean">Remove synced entries older than 7 days from this phone</button>` : ""}`;
+    wireEntryActions($app);
+    document.getElementById("syncNow").onclick = () => { if (!navigator.onLine) toast("Still offline", "bad"); syncAll(); };
+    const c = document.getElementById("clean");
+    if (c) c.onclick = () => { const cut = Date.now() - 7 * 864e5;
+      S.queue = S.queue.filter((e) => !(e.status === "synced" && (e.synced_at || 0) < cut)); saveQueue(); draw(); };
+  };
+  onDataChanged = () => { renderNet(); draw(); };
+  draw();
+}
+
+// ================================================================ admin
+function viewAdmin(tab) {
+  const tabs = [["report", "Report"], ["staff", "Staff"], ["products", "Products"]];
+  $app.innerHTML = `<div class="noprint"><a href="#home"><button class="secondary">← Back</button></a>
+    <div class="tabs">${tabs.map(([k, t]) => `<a href="#admin-${k}"><button class="${k === tab ? "on" : ""}">${t}</button></a>`).join("")}</div></div>
+    <div id="pane"></div>`;
+  if (!navigator.onLine) { document.getElementById("pane").innerHTML = `<p class="err">Admin screens need internet. / අන්තර්ජාලය අවශ්‍යයි.</p>`; return; }
+  ({ report: adminReport, staff: adminStaff, products: adminProducts }[tab] || adminReport)();
+}
+function mvRow(m) {
+  return `<tr><td class="small" style="white-space:nowrap">${esc(m.saved_at_lk.slice(0, 10))}<br>${esc(m.saved_at_lk.slice(11))}
+      ${m.was_offline ? `<br><span class="muted">offline, synced ${esc((m.received_at_lk || "").slice(11, 16))}</span>` : ""}</td>
+    <td class="small">${m.items.map((i) => `${esc(i.name_en)}<br><span class="muted">${esc(i.name_si)}</span>`).join("<br>")}</td>
+    <td class="n small">${m.items.map((i) => `<b>${i.qty}</b><br>&nbsp;`).join("<br>")}</td>
+    <td class="small">${esc(LOC[m.from][0])}</td><td class="small">${esc(LOC[m.to][0])}</td>
+    <td class="small">${esc(m.user_name)}</td><td class="small">${esc(m.note)}</td>
+    <td class="small"><span class="st ${m.status === "POSTED" ? "synced" : m.status === "REVIEW" ? "review" : "cancelled"}">${esc(m.status)}</span></td></tr>`;
+}
+async function adminReport() {
+  const pane = document.getElementById("pane"); const t = todayLk();
+  pane.innerHTML = `<h1>Stock report<span class="si">තොග වාර්තාව</span></h1>
+    <div class="card noprint"><div class="row"><div><label>From / සිට</label><input type="date" id="df" value="${t}"></div>
+      <div><label>To / දක්වා</label><input type="date" id="dt" value="${t}"></div></div>
+      <button class="block" id="run">Show report / පෙන්වන්න</button>
+      <button class="block secondary" id="print">Print / Save as PDF</button></div><div id="out"></div>`;
+  const run = async () => {
+    const out = document.getElementById("out"); out.innerHTML = "Loading…";
+    try {
+      const r = await rpc("report", { from: document.getElementById("df").value, to: document.getElementById("dt").value });
+      const L = ["PRODUCTION", "MINI", "SHOP"];
+      out.innerHTML = `<p class="small muted">New Monis Bakery &amp; Restaurant (Pvt) Ltd · ${esc(r.from)} to ${esc(r.to)} (Sri Lanka time) · generated ${esc(r.generated_at_lk)}</p>
+      ${r.review.length ? `<div class="card" style="border-left:6px solid var(--bad)"><h2 style="margin-top:0">⚠ Needs review (${r.review.length})
+        <span class="si">සමාලෝචනය අවශ්‍යයි</span></h2><p class="small">Saved offline, but another device had already used the stock. Not counted in balances until you decide.</p>
+        ${r.review.map((m) => `<div class="card" data-mid="${m.id}"><b>${esc(MOVES[m.type].title[0])}</b> · ${esc(m.user_name)} · saved ${esc(m.saved_at_lk)}<br>
+          ${m.items.map((i) => `${esc(i.name_en)}: <b>${i.qty}</b> <input type="number" min="0" inputmode="numeric" data-pid="${i.product_id}" value="${i.qty}" style="width:110px;min-height:44px;display:inline-block">`).join("<br>")}
+          <p class="err small">${esc(m.review_reason)}</p>${m.note ? `<p class="small">📝 ${esc(m.note)}</p>` : ""}
+          <div class="row"><button data-res="POST">Post these quantities</button><button class="danger" data-res="CANCEL">Cancel entry</button></div></div>`).join("")}</div>` : ""}
+      <div class="card"><h2 style="margin-top:0">Totals in period<span class="si">කාලය තුළ එකතුව</span></h2><div class="scroll"><table>
+        <tr><th>Product</th><th class="n">Produced<span class="si">නිෂ්පාදිත</span></th><th class="n">To Mini Store<span class="si">කුඩා ගබඩාවට</span></th><th class="n">To Shop<span class="si">සාප්පුවට</span></th></tr>
+        ${r.products.map((p) => `<tr><td>${pname(p)}</td><td class="n">${p.produced}</td><td class="n">${p.transferred}</td><td class="n">${p.collected}</td></tr>`).join("")}</table></div></div>
+      <div class="card"><h2 style="margin-top:0">Balances at end of ${esc(r.to)}<span class="si">ශේෂ</span></h2><div class="scroll"><table>
+        <tr><th>Product</th>${L.map((l) => `<th class="n">${esc(LOC[l][0])}</th>`).join("")}</tr>
+        ${r.products.map((p) => `<tr><td>${pname(p)}</td>${L.map((l) => `<td class="n"><b>${p.balance_end[l]}</b></td>`).join("")}</tr>`).join("")}</table></div></div>
+      <h2>Movements (${r.movements.length})<span class="si">චලනයන්</span></h2>
+      <div class="scroll"><table><tr><th>Date &amp; time (LK)</th><th>Product</th><th class="n">Qty</th><th>From</th><th>To</th><th>User</th><th>Note</th><th>Status</th></tr>
+        ${r.movements.map(mvRow).join("")}</table></div>`;
+      out.querySelectorAll("[data-res]").forEach((b) => (b.onclick = async () => {
+        const card = b.closest("[data-mid]"); b.disabled = true;
+        const items = [...card.querySelectorAll("input[data-pid]")].map((i) => ({ product_id: +i.dataset.pid, qty: parseInt(i.value, 10) || 0 }));
+        try {
+          const res = await rpc("resolve_review", { movement_id: +card.dataset.mid, action: b.dataset.res, items });
+          if (res.status === "REJECTED") toast("Not enough stock: " + res.shortages.map((x) => `${x.name_en} available ${x.available}`).join(", "), "bad", 7000);
+          else { toast(res.status === "POSTED" ? "Posted" : "Cancelled", "ok"); refreshBoot().catch(() => {}); run(); }
+        } catch (e) { toast(e.message, "bad"); } finally { b.disabled = false; }
+      }));
+    } catch (e) { out.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+  };
+  document.getElementById("run").onclick = run;
+  document.getElementById("print").onclick = () => window.print();
+  run();
+}
+async function adminStaff() {
+  const pane = document.getElementById("pane");
+  const draw = (list) => {
+    pane.innerHTML = `<h1>Staff sign-ins<span class="si">කාර්ය මණ්ඩලය</span></h1>
+      <p class="small muted">New staff create their own sign-in on their phone ("New staff member?"). Then give them a role here.</p>
+      ${list.map((u) => `<div class="card" data-uid="${esc(u.user_id)}">
+        <b>${esc(u.full_name)}</b> <span class="muted">@${esc(u.username)}</span>
+        ${u.role === "PENDING" ? `<span class="st review">NEW – needs a role</span>` : ""} ${u.active ? "" : `<span class="st cancelled">switched off</span>`}
+        <div class="row" style="margin-top:8px"><select data-f="role">${Object.keys(ROLE).map((k) => `<option value="${k}" ${k === u.role ? "selected" : ""}>${ROLE[k][0]}</option>`).join("")}</select>
+          <button class="secondary" data-f="active" data-v="${u.active ? 0 : 1}">${u.active ? "Switch off" : "Switch on"}</button></div>
+        <div class="row"><input type="password" placeholder="New password (6+)" data-f="pw"><button class="secondary" data-f="setpw">Set</button></div></div>`).join("")}`;
+    const upd = async (uid, p, msg) => { try { draw(await rpc("admin_update_staff", { user_id: uid, ...p })); toast(msg, "ok"); } catch (e) { toast(e.message, "bad"); } };
+    pane.querySelectorAll("[data-uid]").forEach((c) => {
+      const uid = c.dataset.uid;
+      c.querySelector('[data-f="role"]').onchange = (e) => upd(uid, { role: e.target.value }, "Role saved");
+      c.querySelector('[data-f="active"]').onclick = (e) => upd(uid, { active: e.target.dataset.v === "1" }, "Saved");
+      c.querySelector('[data-f="setpw"]').onclick = async () => {
+        try { await rpc("admin_set_password", { user_id: uid, password: c.querySelector('[data-f="pw"]').value }); toast("Password changed", "ok"); }
+        catch (e) { toast(e.message, "bad"); }
+      };
+    });
+  };
+  try { draw(await rpc("admin_list_staff", {})); } catch (e) { pane.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+function adminProducts() {
+  const pane = document.getElementById("pane");
+  const all = (S.boot.products || []);
+  pane.innerHTML = `<div class="noprint"><h1>Products &amp; barcodes<span class="si">භාණ්ඩ සහ බාර්කෝඩ්</span></h1>
+    ${all.map((p) => `<div class="card"><form data-id="${p.id}">
+      <div class="row"><div><label>English</label><input name="name_en" value="${esc(p.name_en)}" required></div>
+      <div><label>සිංහල</label><input name="name_si" value="${esc(p.name_si)}" required></div></div>
+      <label>Barcode (one per product, reusable)</label><input name="barcode" value="${esc(p.barcode)}" required>
+      <div class="row" style="margin-top:8px"><button>Save</button>
+      <button type="button" class="secondary" data-toggle="${p.active ? 0 : 1}">${p.active ? "Switch off" : "Switch on"}</button></div></form></div>`).join("")}
+    <div class="card"><h2 style="margin-top:0">Add product / භාණ්ඩයක් එක් කරන්න</h2><form id="np">
+      <label>English name</label><input name="name_en" required><label>Sinhala name / සිංහල නම</label><input name="name_si" required>
+      <label>Barcode (scan the pack, or leave blank to make one)</label><input name="barcode">
+      <button class="block">Add</button></form></div>
+    <button class="block secondary" id="printLabels">🖨 Print barcode labels</button></div>
+    <div class="label-sheet">${all.filter((p) => p.active).map((p) => `<div class="label"><div><b>${esc(p.name_si)}</b> · ${esc(p.name_en)}</div>
+      ${code128svg(p.barcode)}<div class="small">${esc(p.barcode)}</div></div>`).join("")}</div>`;
+  const save = async (body) => { try { const b = await rpc("admin_save_product", body); b.fetched_at = Date.now(); S.boot = b; LS.set("boot", b); toast("Saved", "ok"); adminProducts(); } catch (e) { toast(e.message, "bad"); } };
+  pane.querySelectorAll("form[data-id]").forEach((f) => {
+    f.onsubmit = (e) => { e.preventDefault(); save({ id: +f.dataset.id, ...Object.fromEntries(new FormData(f)) }); };
+    f.querySelector("[data-toggle]").onclick = (e) => save({ id: +f.dataset.id, ...Object.fromEntries(new FormData(f)), active: e.target.dataset.toggle === "1" });
+  });
+  const np = document.getElementById("np");
+  np.onsubmit = (e) => { e.preventDefault(); const b = Object.fromEntries(new FormData(np));
+    if (!b.barcode) b.barcode = "NM" + (1000 + Math.max(0, ...all.map((p) => +String(p.barcode).replace(/\D/g, "") || 0)) % 1000 + 1);
+    save(b); };
+  document.getElementById("printLabels").onclick = () => window.print();
+}
+
+// ================================================================ start
+async function start() {
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  route();
+  if (configured() && session()) syncAll().then(() => { if (!S.boot) route(); });
+}
+start();
