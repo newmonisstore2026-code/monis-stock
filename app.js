@@ -338,6 +338,7 @@ function route() {
   if (navigator.onLine) setTimeout(syncAll, 0); // fresh balances from the server whenever a screen opens
   if (a === "move" && MOVES[b]) return viewMove(b);
   if (a === "entries") return viewEntries();
+  if (a === "additem" && (u.role === "STOREKEEPER" || u.role === "ADMIN")) return viewAddItem();
   if (a === "admin" && u.role === "ADMIN") return viewAdmin(b || "report");
   return viewHome();
 }
@@ -364,7 +365,8 @@ function balancesTable() {
 }
 function viewHome() {
   const u = me(); const actions = [];
-  if (u.role === "STOREKEEPER") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#move-TRANSFER", MOVES.TRANSFER.title]);
+  if (u.role === "STOREKEEPER") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#move-TRANSFER", MOVES.TRANSFER.title],
+                                             ["#additem", ["Add new item", "අලුත් භාණ්ඩයක් එක් කරන්න"]]);
   if (u.role === "MANAGER") actions.push(["#move-COLLECTION", MOVES.COLLECTION.title]);
   if (u.role === "ADMIN") actions.push(["#admin-report", ["Reports", "වාර්තා"]], ["#admin-staff", ["Staff sign-ins", "කාර්ය මණ්ඩලය"]],
                                        ["#admin-products", ["Products & barcodes", "භාණ්ඩ සහ බාර්කෝඩ්"]]);
@@ -487,7 +489,13 @@ function viewMove(type) {
   function onCode(code) {
     const f = document.getElementById("found");
     const p = productByBarcode(code);
-    if (!p) { f.innerHTML = `<p class="err">No product has barcode "${esc(code)}". / මෙම බාර්කෝඩ් එකට භාණ්ඩයක් නැත.</p>`; return; }
+    if (!p) {
+      f.innerHTML = `<p class="err">No product has barcode "${esc(code)}". / මෙම බාර්කෝඩ් එකට භාණ්ඩයක් නැත.</p>
+        ${me().role === "STOREKEEPER" ? `<button class="block ghost" id="addNew">+ Add as a new item / අලුත් භාණ්ඩයක් ලෙස එක් කරන්න</button>` : ""}`;
+      const an = document.getElementById("addNew");
+      if (an) an.onclick = () => { S.prefillBarcode = code; location.hash = "#additem"; };
+      return;
+    }
     const av = available(p.id);
     f.innerHTML = `<div class="card found">
       <div style="font-size:22px">${pname(p)}</div><div class="small muted">Barcode ${esc(p.barcode)}</div>
@@ -557,6 +565,64 @@ function viewMove(type) {
     const r = document.createElement("div"); r.innerHTML = `<h2>Last entry<span class="si">අවසන් සටහන</span></h2>${entryCard(entry)}`;
     const old = document.getElementById("lastEntry"); if (old) old.remove(); r.id = "lastEntry"; $app.appendChild(r);
     wireEntryActions(r); r.scrollIntoView({ behavior: "smooth" });
+  };
+}
+
+// ================================================================ add a new item (Storekeeper / Admin)
+function viewAddItem() {
+  const pre = S.prefillBarcode || ""; S.prefillBarcode = "";
+  $app.innerHTML = `
+    <a href="#home"><button class="secondary">← Back / ආපසු</button></a>
+    <h1>${bi(["Add new item", "අලුත් භාණ්ඩයක් එක් කරන්න"])}</h1>
+    <p class="small muted">Check the list first so the same item is not added twice. Only the Admin can change or switch off items later.</p>
+    <div class="card"><form id="ni">
+      <label>Sinhala name / සිංහල නම *</label><input name="name_si" required maxlength="60" placeholder="උදා: මාළු බනිස්">
+      <label>English name / ඉංග්‍රීසි නම *</label><input name="name_en" required maxlength="60" placeholder="e.g. Fish Bun">
+      <label>Barcode / බාර්කෝඩ්</label>
+      <div class="row"><input name="barcode" id="nbc" value="${esc(pre)}" autocomplete="off" autocapitalize="characters" placeholder="Scan the pack, or leave blank">
+        <button type="button" class="secondary" id="nscan" style="flex:0 0 auto">📷</button></div>
+      <div id="cam"></div>
+      <p class="small muted">Leave the barcode blank and the app makes one (NM…). You can then print its label.<br>බාර්කෝඩ් එක හිස්ව තැබුවොත් ඇප් එක අලුත් එකක් සාදයි.</p>
+      <div id="niConfirm"></div>
+      <button class="block" id="niSave">Add item / එක් කරන්න</button>
+    </form></div>
+    <div id="niDone"></div>
+    <div class="card" id="niList"></div>`;
+  const drawList = () => { document.getElementById("niList").innerHTML = `<b>Items already in the list / දැනට ඇති භාණ්ඩ</b>
+      ${products().map((p) => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)"><span>${pname(p)}</span><span class="small muted">${esc(p.barcode)}</span></div>`).join("")}`; };
+  drawList();
+  const f = document.getElementById("ni");
+  document.getElementById("nscan").onclick = () => startCamera((code) => { document.getElementById("nbc").value = code; toast("Barcode " + code, "ok", 1500); });
+  let confirming = false;
+  f.oninput = () => { confirming = false; document.getElementById("niConfirm").innerHTML = ""; document.getElementById("niSave").textContent = "Add item / එක් කරන්න"; };
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const body = { name_si: f.name_si.value.trim(), name_en: f.name_en.value.trim(), barcode: f.barcode.value.trim() };
+    if (!body.name_si || !body.name_en) { toast("Both names are needed", "bad"); return; }
+    const dup = products().find((p) => p.name_en.toLowerCase() === body.name_en.toLowerCase() || p.name_si === body.name_si || (body.barcode && p.barcode === body.barcode));
+    if (dup) { toast(`Already in the list: ${dup.name_en} (${dup.barcode})`, "bad", 6000); return; }
+    if (!navigator.onLine) { toast("Adding an item needs internet. / අන්තර්ජාලය අවශ්‍යයි.", "bad", 6000); return; }
+    const btn = document.getElementById("niSave");
+    if (!confirming) {
+      confirming = true;
+      document.getElementById("niConfirm").innerHTML = `<div class="card" style="background:#fff8ec;color:#2b1d12"><b>Please confirm / තහවුරු කරන්න</b><br>
+        ${esc(body.name_si)} / ${esc(body.name_en)}<br>Barcode: ${body.barcode ? esc(body.barcode) : "new code will be made"}</div>`;
+      btn.textContent = "Confirm & add / තහවුරු කර එක් කරන්න"; return;
+    }
+    btn.disabled = true; btn.textContent = "Saving…";
+    try {
+      const r = await rpc("add_product", body);
+      const added = r.added; delete r.added; r.fetched_at = Date.now(); S.boot = r; LS.set("boot", r);
+      f.reset(); confirming = false; document.getElementById("niConfirm").innerHTML = ""; drawList();
+      document.getElementById("niDone").innerHTML = `<div class="card found"><h2 style="margin-top:0">Added ✓ / එක් කළා</h2>
+        <div class="label-sheet"><div class="label"><div><b>${esc(added.name_si)}</b> · ${esc(added.name_en)}</div>${code128svg(added.barcode)}<div class="small">${esc(added.barcode)}</div></div></div>
+        <button class="block secondary noprint" id="niPrint">🖨 Print label / ලේබලය මුද්‍රණය</button>
+        <a href="#move-PRODUCTION" class="noprint"><button class="block">Record production now / දැන් නිෂ්පාදනය ඇතුළත් කරන්න</button></a></div>`;
+      document.getElementById("niPrint").onclick = () => { document.body.classList.add("print-label"); window.print(); setTimeout(() => document.body.classList.remove("print-label"), 1000); };
+      document.getElementById("niDone").scrollIntoView({ behavior: "smooth" });
+      toast(`${added.name_en} added – barcode ${added.barcode}`, "ok", 5000);
+    } catch (er) { toast(er.network ? "No internet – try again when online" : er.message, "bad", 7000); }
+    finally { btn.disabled = false; if (!confirming) btn.textContent = "Add item / එක් කරන්න"; }
   };
 }
 
