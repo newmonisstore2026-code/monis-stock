@@ -1,0 +1,22 @@
+# New Monis Stock – change log
+
+Live app: https://newmonisstore2026-code.github.io/monis-stock/
+Database: Supabase project `new-monis` (hmlrniqcccrjemltrkgy). All times Asia/Colombo.
+
+| Version | Date (LK) | What changed | Database script |
+|---|---|---|---|
+| v2.4.0 | 2026-12-01 | Branches + presets (item lists); Storekeeper sends Production Store → Branch with an auto-numbered bill (BR…), barcode, driver, vehicle, signed-in person; Manager/Cashier scans and confirms; Admin bills dashboard (tap a bill to see items, who confirmed, user ID, time; print/PDF); branch balance columns | update_5_branches.sql |
+| v2.3.0 | 2026-12-01 | A4 barcode label sheets: 2.5 in × 1 in labels, 2 columns, 1 cm gap, 18 per page, print / Save as PDF (Storekeeper, Admin) | none |
+| v2.2.0 | 2026-12-01 | Production Store → Shop direct with delivery note (DN…), Shop confirms by scanning, differences to Admin (return / write off), Cashier role, automatic app update on phones | update_3_direct_to_shop.sql |
+| v2.1.0 | 2026-12-01 | Storekeeper can add new items (Sinhala/English names, scan or auto barcode, label) | update_2_add_items.sql |
+| v2.0.0 | 2026-12-01 | PWA on GitHub Pages + Supabase: sign-ins, roles, production intake, Mini Store transfer, Shop collection, offline saving and sync without duplicates, Admin report | supabase_setup.sql |
+
+`supabase_setup.sql` already contains every update: a brand-new database needs only that file.
+
+## How to make a new update
+1. Tell Claude what to change (in the "Bakery stock app PWA" chat, or a new chat with the project summary).
+2. Claude builds and tests it, then asks for **OK**.
+3. Claude runs the database change in Supabase and uploads the app files here; phones update themselves.
+4. Add a row to this table.
+
+`project/test/` holds the automated tests (Postgres 16 + headless Chrome) used before each release.

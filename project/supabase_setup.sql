@@ -1,0 +1,1395 @@
+-- =====================================================================
+-- New Monis Bakery & Restaurant (Pvt) Ltd
+-- Production & Stock Transfer app - Supabase database setup (v2, PWA)
+--
+-- HOW TO RUN: Supabase dashboard -> SQL Editor -> New query -> paste this
+-- whole file -> Run. Safe to run again (it will not delete data).
+--
+-- Design:
+--  * All tables live in schema "nm", which the public API cannot reach.
+--  * The app only calls the functions below (public.*). Each function checks
+--    the signed-in user's role, so phones cannot change stock directly.
+--  * post_movement() applies both sides of a transfer in ONE transaction,
+--    locks the stock rows, blocks overdraw, and uses the device-made
+--    request_id so a retried save is counted only once.
+--  * Entries saved offline that no longer fit the available stock are
+--    stored with status REVIEW (not applied) for the Admin to resolve.
+-- =====================================================================
+
+create extension if not exists pgcrypto with schema extensions;
+create schema if not exists nm;
+revoke all on schema nm from public;
+
+-- ---------------------------------------------------------------- tables
+create table if not exists nm.locations (
+  id         int primary key,
+  code       text not null unique,
+  name_en    text not null,
+  name_si    text not null,
+  sort_order int  not null
+);
+insert into nm.locations values
+  (1, 'PRODUCTION', 'Production Store (Main Store)', 'නිෂ්පාදන ගබඩාව (ප්‍රධාන ගබඩාව)', 1),
+  (2, 'MINI',       'Mini Store',                    'කුඩා ගබඩාව',                        2),
+  (3, 'SHOP',       'Shop',                          'සාප්පුව',                           3)
+on conflict (id) do nothing;
+
+create table if not exists nm.staff (
+  user_id    uuid primary key references auth.users(id) on delete cascade,
+  username   text not null unique,
+  full_name  text not null,
+  role       text not null default 'PENDING'
+             check (role in ('PENDING','STOREKEEPER','MANAGER','ADMIN')),
+  active     boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists nm.products (
+  id         bigint generated always as identity primary key,
+  barcode    text not null unique,          -- one reusable barcode per product
+  name_en    text not null,
+  name_si    text not null,
+  sort_order int  not null default 0,
+  active     boolean not null default true,
+  created_at timestamptz not null default now()
+);
+insert into nm.products (barcode, name_en, name_si, sort_order) values
+  ('NM1001', 'Boruwa',      'බොරුව',       1),
+  ('NM1002', 'Rusk',        'රස්ක්',        2),
+  ('NM1003', 'Layer Thara', 'ලේයර් තාරා',  3)
+on conflict (barcode) do nothing;
+
+create table if not exists nm.stock (
+  location_id int    not null references nm.locations(id),
+  product_id  bigint not null references nm.products(id),
+  qty         int    not null default 0 check (qty >= 0),   -- can never go negative
+  primary key (location_id, product_id)
+);
+
+create table if not exists nm.movements (
+  id               bigint generated always as identity primary key,
+  request_id       uuid not null unique,     -- made on the phone; blocks duplicate posting
+  type             text not null check (type in ('PRODUCTION','TRANSFER','COLLECTION')),
+  from_location_id int references nm.locations(id),     -- null = from the bakery
+  to_location_id   int not null references nm.locations(id),
+  user_id          uuid not null references nm.staff(user_id),
+  staff_name       text not null,            -- name at the time of saving (audit record)
+  note             text not null default '',
+  saved_at         timestamptz not null,     -- when the staff member pressed Save on the phone
+  received_at      timestamptz not null default now(),  -- when it reached the server
+  posted_at        timestamptz,              -- when applied to stock (null while in review)
+  status           text not null check (status in ('POSTED','REVIEW','CANCELLED')),
+  was_offline      boolean not null default false,
+  review_reason    text,
+  resolved_by_name text,
+  resolved_at      timestamptz,
+  resolve_note     text
+);
+create index if not exists movements_saved_idx  on nm.movements (saved_at);
+create index if not exists movements_status_idx on nm.movements (status);
+
+create table if not exists nm.movement_items (
+  movement_id bigint not null references nm.movements(id) on delete cascade,
+  product_id  bigint not null references nm.products(id),
+  qty         int    not null check (qty > 0),
+  primary key (movement_id, product_id)
+);
+
+-- ---------------------------------------------------------------- new sign-ups
+-- Staff create their own sign-in in the app. They start as PENDING until the
+-- Admin gives them a role. The very first person to sign up becomes ADMIN.
+create or replace function nm.on_auth_user_created() returns trigger
+language plpgsql security definer set search_path = nm, public as $$
+declare
+  v_user text := lower(coalesce(new.raw_user_meta_data->>'username', split_part(new.email, '@', 1)));
+  v_name text := coalesce(nullif(trim(new.raw_user_meta_data->>'full_name'), ''), v_user);
+  v_role text := 'PENDING';
+begin
+  perform pg_advisory_xact_lock(424242);
+  if not exists (select 1 from nm.staff where role = 'ADMIN') then
+    v_role := 'ADMIN';
+  end if;
+  insert into nm.staff (user_id, username, full_name, role)
+  values (new.id, v_user, v_name, v_role)
+  on conflict do nothing;
+  return new;
+end $$;
+
+drop trigger if exists nm_on_auth_user_created on auth.users;
+create trigger nm_on_auth_user_created after insert on auth.users
+  for each row execute function nm.on_auth_user_created();
+
+-- ---------------------------------------------------------------- helpers
+create or replace function nm.me() returns nm.staff
+language plpgsql stable security definer set search_path = nm, public as $$
+declare s nm.staff;
+begin
+  select * into s from nm.staff where user_id = auth.uid();
+  if s.user_id is null then
+    raise exception 'NOT_SIGNED_IN: Please sign in again';
+  end if;
+  if not s.active then
+    raise exception 'INACTIVE: This account has been switched off. Please ask the Admin.';
+  end if;
+  return s;
+end $$;
+
+create or replace function nm.need_role(roles text[]) returns nm.staff
+language plpgsql stable security definer set search_path = nm, public as $$
+declare s nm.staff := nm.me();
+begin
+  if not (s.role = any(roles)) then
+    raise exception 'FORBIDDEN: Your role (%) cannot do this', s.role;
+  end if;
+  return s;
+end $$;
+
+create or replace function nm.lk(ts timestamptz) returns text
+language sql immutable as $$
+  select to_char(ts at time zone 'Asia/Colombo', 'YYYY-MM-DD HH24:MI:SS')
+$$;
+
+create or replace function nm.today_lk() returns date
+language sql stable as $$ select (now() at time zone 'Asia/Colombo')::date $$;
+
+create or replace function nm.balances() returns jsonb
+language sql stable security definer set search_path = nm, public as $$
+  select coalesce(jsonb_object_agg(p.id::text, b.bal), '{}'::jsonb)
+  from nm.products p
+  cross join lateral (
+    select jsonb_object_agg(l.code, coalesce(s.qty, 0)) bal
+    from nm.locations l
+    left join nm.stock s on s.location_id = l.id and s.product_id = p.id
+  ) b
+$$;
+
+create or replace function nm.movement_json(p_id bigint) returns jsonb
+language sql stable security definer set search_path = nm, public as $$
+  select jsonb_build_object(
+    'id', m.id, 'request_id', m.request_id, 'type', m.type, 'status', m.status,
+    'from', coalesce(lf.code, 'BAKERY'), 'to', lt.code,
+    'user_id', m.user_id, 'user_name', m.staff_name, 'user_role', st.role,
+    'note', m.note,
+    'saved_at_lk', nm.lk(m.saved_at), 'received_at_lk', nm.lk(m.received_at),
+    'posted_at_lk', nm.lk(m.posted_at), 'was_offline', m.was_offline,
+    'review_reason', m.review_reason, 'resolved_by_name', m.resolved_by_name,
+    'resolved_at_lk', nm.lk(m.resolved_at), 'resolve_note', m.resolve_note,
+    'items', coalesce((
+      select jsonb_agg(jsonb_build_object('product_id', p.id, 'barcode', p.barcode,
+                       'name_en', p.name_en, 'name_si', p.name_si, 'qty', mi.qty)
+                       order by p.sort_order, p.id)
+      from nm.movement_items mi join nm.products p on p.id = mi.product_id
+      where mi.movement_id = m.id), '[]'::jsonb))
+  from nm.movements m
+  join nm.staff st on st.user_id = m.user_id
+  left join nm.locations lf on lf.id = m.from_location_id
+  join nm.locations lt on lt.id = m.to_location_id
+  where m.id = p_id
+$$;
+
+-- Lock the stock rows for a set of products at the given locations (always
+-- in the same order, so two phones can never deadlock), and return what is
+-- short at the source location.
+create or replace function nm.lock_and_check(p_from int, p_to int, p_lines jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare r record; short jsonb := '[]'::jsonb; v_need int;
+begin
+  insert into nm.stock (location_id, product_id)
+  select loc, k::bigint
+  from jsonb_object_keys(p_lines) k
+  cross join unnest(array_remove(array[p_from, p_to], null)) loc
+  on conflict do nothing;
+
+  perform 1 from nm.stock
+   where product_id in (select k::bigint from jsonb_object_keys(p_lines) k)
+     and location_id in (p_from, p_to)
+   order by location_id, product_id
+   for update;
+
+  if p_from is not null then
+    for r in select s.product_id, s.qty, p.name_en, p.name_si
+               from nm.stock s join nm.products p on p.id = s.product_id
+              where s.location_id = p_from
+                and s.product_id in (select k::bigint from jsonb_object_keys(p_lines) k)
+              order by p.sort_order, p.id
+    loop
+      v_need := (p_lines->>r.product_id::text)::int;
+      if v_need > r.qty then
+        short := short || jsonb_build_object('product_id', r.product_id, 'name_en', r.name_en,
+                   'name_si', r.name_si, 'requested', v_need, 'available', r.qty);
+      end if;
+    end loop;
+  end if;
+  return short;
+end $$;
+
+create or replace function nm.apply_lines(p_from int, p_to int, p_lines jsonb) returns void
+language plpgsql security definer set search_path = nm, public as $$
+declare k text;
+begin
+  for k in select jsonb_object_keys(p_lines) loop
+    if p_from is not null then
+      update nm.stock set qty = qty - (p_lines->>k)::int
+       where location_id = p_from and product_id = k::bigint;
+    end if;
+    update nm.stock set qty = qty + (p_lines->>k)::int
+     where location_id = p_to and product_id = k::bigint;
+  end loop;
+end $$;
+
+-- Turn [{product_id|barcode, qty}, ...] into {"<product_id>": total_qty}
+-- (two scans of the same product are added together).
+create or replace function nm.parse_lines(p_items jsonb, p_allow_zero boolean default false) returns jsonb
+language plpgsql stable security definer set search_path = nm, public as $$
+declare e jsonb; pr nm.products; q int; lines jsonb := '{}'::jsonb;
+begin
+  if jsonb_typeof(p_items) is distinct from 'array' or jsonb_array_length(p_items) = 0 then
+    raise exception 'BAD_REQUEST: Scan at least one product';
+  end if;
+  if jsonb_array_length(p_items) > 200 then
+    raise exception 'BAD_REQUEST: Too many lines';
+  end if;
+  for e in select * from jsonb_array_elements(p_items) loop
+    pr := null;
+    if e ? 'product_id' and e->>'product_id' ~ '^\d+$' then
+      select * into pr from nm.products where id = (e->>'product_id')::bigint;
+    elsif e ? 'barcode' then
+      select * into pr from nm.products where barcode = trim(e->>'barcode');
+    end if;
+    if pr.id is null then
+      raise exception 'NOT_FOUND: Unknown product %', coalesce(e->>'barcode', e->>'product_id');
+    end if;
+    if not pr.active then
+      raise exception 'BAD_REQUEST: % is switched off', pr.name_en;
+    end if;
+    if coalesce(e->>'qty', '') !~ '^\s*\d{1,6}\s*$' then
+      raise exception 'BAD_REQUEST: Quantity for % must be a whole number', pr.name_en;
+    end if;
+    q := (e->>'qty')::int;
+    if q > 100000 or (q < 1 and not p_allow_zero) then
+      raise exception 'BAD_REQUEST: Quantity for % must be between 1 and 100000', pr.name_en;
+    end if;
+    if q > 0 then
+      lines := jsonb_set(lines, array[pr.id::text], to_jsonb(coalesce((lines->>pr.id::text)::int, 0) + q));
+    end if;
+  end loop;
+  return lines;
+end $$;
+
+-- ================================================================ API (RPC)
+-- Every function takes one JSON argument "p".
+
+create or replace function public.app_bootstrap(p jsonb default '{}'::jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare s nm.staff := nm.me(); res jsonb;
+begin
+  res := jsonb_build_object(
+    'me', jsonb_build_object('user_id', s.user_id, 'username', s.username,
+                             'full_name', s.full_name, 'role', s.role),
+    'server_time_lk', nm.lk(now()), 'timezone', 'Asia/Colombo');
+  if s.role = 'PENDING' then
+    return res;
+  end if;
+  return res || jsonb_build_object(
+    'locations', (select jsonb_agg(to_jsonb(l) order by l.sort_order) from nm.locations l),
+    'products',  (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'barcode', barcode,
+                     'name_en', name_en, 'name_si', name_si, 'sort_order', sort_order, 'active', active)
+                     order by sort_order, id), '[]'::jsonb)
+                  from nm.products where active or s.role = 'ADMIN'),
+    'balances',  nm.balances(),
+    'review_count', (select count(*) from nm.movements
+                      where status = 'REVIEW' and (s.role = 'ADMIN' or user_id = s.user_id)));
+end $$;
+
+create or replace function public.post_movement(p jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare
+  s        nm.staff := nm.me();
+  v_type   text := upper(coalesce(p->>'type', ''));
+  v_rid    uuid;
+  v_note   text := left(trim(coalesce(p->>'note', '')), 500);
+  v_saved  timestamptz;
+  v_off    boolean := coalesce((p->>'offline')::boolean, false);
+  v_from   int;
+  v_to     int;
+  v_lines  jsonb;
+  v_short  jsonb;
+  v_mid    bigint;
+  ex       nm.movements;
+begin
+  if v_type = 'PRODUCTION' then
+    perform nm.need_role(array['STOREKEEPER']); v_from := null; v_to := 1;
+  elsif v_type = 'TRANSFER' then
+    perform nm.need_role(array['STOREKEEPER']); v_from := 1; v_to := 2;
+  elsif v_type = 'COLLECTION' then
+    perform nm.need_role(array['MANAGER']); v_from := 2; v_to := 3;
+    if v_note = '' then raise exception 'BAD_REQUEST: A collection note is required'; end if;
+  else
+    raise exception 'BAD_REQUEST: Unknown movement type';
+  end if;
+
+  begin
+    v_rid := (p->>'request_id')::uuid;
+  exception when others then
+    raise exception 'BAD_REQUEST: request_id must be a UUID';
+  end;
+  if v_rid is null then raise exception 'BAD_REQUEST: request_id is required'; end if;
+
+  begin
+    v_saved := coalesce((p->>'saved_at')::timestamptz, now());
+  exception when others then
+    v_saved := now();
+  end;
+  if v_saved > now() + interval '5 minutes' then v_saved := now(); end if;  -- phone clock ahead
+
+  -- Same request arriving twice at the same moment: the second waits here.
+  perform pg_advisory_xact_lock(hashtextextended(v_rid::text, 7));
+  select * into ex from nm.movements where request_id = v_rid;
+  if found then
+    if ex.user_id <> s.user_id or ex.type <> v_type then
+      raise exception 'CONFLICT: This entry ID was already used for a different save';
+    end if;
+    return jsonb_build_object('duplicate', true, 'status', ex.status, 'movement', nm.movement_json(ex.id));
+  end if;
+
+  v_lines := nm.parse_lines(p->'items');
+  v_short := nm.lock_and_check(v_from, v_to, v_lines);
+
+  if jsonb_array_length(v_short) > 0 and not v_off then
+    -- Live save: nothing is stored, the phone shows what is available.
+    return jsonb_build_object('duplicate', false, 'status', 'REJECTED', 'shortages', v_short);
+  end if;
+
+  insert into nm.movements (request_id, type, from_location_id, to_location_id, user_id, staff_name,
+                            note, saved_at, posted_at, status, was_offline, review_reason)
+  values (v_rid, v_type, v_from, v_to, s.user_id, s.full_name, v_note, v_saved,
+          case when jsonb_array_length(v_short) = 0 then now() end,
+          case when jsonb_array_length(v_short) = 0 then 'POSTED' else 'REVIEW' end,
+          v_off,
+          case when jsonb_array_length(v_short) > 0 then
+            (select string_agg(format('%s: needed %s, only %s available when synced',
+                     x->>'name_en', x->>'requested', x->>'available'), '; ')
+               from jsonb_array_elements(v_short) x) end)
+  returning id into v_mid;
+
+  insert into nm.movement_items (movement_id, product_id, qty)
+  select v_mid, k::bigint, (v_lines->>k)::int from jsonb_object_keys(v_lines) k;
+
+  if jsonb_array_length(v_short) = 0 then
+    perform nm.apply_lines(v_from, v_to, v_lines);
+    return jsonb_build_object('duplicate', false, 'status', 'POSTED', 'movement', nm.movement_json(v_mid));
+  end if;
+  -- Offline entry that no longer fits: kept for review, NOT applied to stock.
+  return jsonb_build_object('duplicate', false, 'status', 'REVIEW', 'shortages', v_short,
+                            'movement', nm.movement_json(v_mid));
+end $$;
+
+-- Admin decides what to do with an entry flagged for review.
+-- p: {movement_id, action: "POST"|"CANCEL", items?: [{product_id, qty}], note?}
+create or replace function public.resolve_review(p jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare s nm.staff := nm.need_role(array['ADMIN']); m nm.movements; v_lines jsonb; v_short jsonb;
+        v_action text := upper(coalesce(p->>'action', ''));
+begin
+  select * into m from nm.movements where id = (p->>'movement_id')::bigint for update;
+  if m.id is null then raise exception 'NOT_FOUND: Entry not found'; end if;
+  if m.status <> 'REVIEW' then raise exception 'CONFLICT: This entry is already %', m.status; end if;
+
+  if v_action = 'CANCEL' then
+    update nm.movements set status = 'CANCELLED', resolved_by_name = s.full_name, resolved_at = now(),
+           resolve_note = left(coalesce(p->>'note', ''), 500) where id = m.id;
+  elsif v_action = 'POST' then
+    if p ? 'items' then
+      v_lines := nm.parse_lines(p->'items', true);
+    else
+      select jsonb_object_agg(product_id::text, qty) into v_lines from nm.movement_items where movement_id = m.id;
+    end if;
+    if v_lines = '{}'::jsonb then raise exception 'BAD_REQUEST: Nothing left to post - use Cancel'; end if;
+    v_short := nm.lock_and_check(m.from_location_id, m.to_location_id, v_lines);
+    if jsonb_array_length(v_short) > 0 then
+      return jsonb_build_object('status', 'REJECTED', 'shortages', v_short);
+    end if;
+    delete from nm.movement_items where movement_id = m.id;
+    insert into nm.movement_items (movement_id, product_id, qty)
+    select m.id, k::bigint, (v_lines->>k)::int from jsonb_object_keys(v_lines) k;
+    perform nm.apply_lines(m.from_location_id, m.to_location_id, v_lines);
+    update nm.movements set status = 'POSTED', posted_at = now(), resolved_by_name = s.full_name,
+           resolved_at = now(), resolve_note = left(coalesce(p->>'note', ''), 500) where id = m.id;
+  else
+    raise exception 'BAD_REQUEST: action must be POST or CANCEL';
+  end if;
+  return jsonb_build_object('status', (select status from nm.movements where id = m.id),
+                            'movement', nm.movement_json(m.id), 'balances', nm.balances());
+end $$;
+
+-- Recent entries: Admin sees everyone's, staff see their own.
+create or replace function public.recent_movements(p jsonb default '{}'::jsonb) returns jsonb
+language plpgsql stable security definer set search_path = nm, public as $$
+declare s nm.staff := nm.me(); v_lim int := least(coalesce((p->>'limit')::int, 30), 300);
+begin
+  if s.role = 'PENDING' then raise exception 'FORBIDDEN: Waiting for the Admin to give you a role'; end if;
+  return coalesce((select jsonb_agg(nm.movement_json(id) order by saved_at desc, id desc)
+                   from (select id, saved_at from nm.movements
+                          where s.role = 'ADMIN' or user_id = s.user_id
+                          order by saved_at desc, id desc limit v_lim) x), '[]'::jsonb);
+end $$;
+
+-- Admin report. p: {from: 'YYYY-MM-DD', to: 'YYYY-MM-DD'} in Sri Lanka dates.
+-- Movements are dated by when they were saved on the phone (Asia/Colombo).
+create or replace function public.report(p jsonb default '{}'::jsonb) returns jsonb
+language plpgsql stable security definer set search_path = nm, public as $$
+declare
+  s      nm.staff := nm.need_role(array['ADMIN']);
+  d_from date := coalesce(nullif(p->>'from', '')::date, nm.today_lk());
+  d_to   date := coalesce(nullif(p->>'to', '')::date, nm.today_lk());
+  t0     timestamptz;
+  t1     timestamptz;
+begin
+  if d_from > d_to then raise exception 'BAD_REQUEST: From date must be on or before To date'; end if;
+  t0 := (d_from::timestamp) at time zone 'Asia/Colombo';
+  t1 := ((d_to + 1)::timestamp) at time zone 'Asia/Colombo';
+  return jsonb_build_object(
+    'from', d_from, 'to', d_to, 'timezone', 'Asia/Colombo', 'generated_at_lk', nm.lk(now()),
+    'locations', (select jsonb_agg(to_jsonb(l) order by l.sort_order) from nm.locations l),
+    'products', (
+      select coalesce(jsonb_agg(jsonb_build_object(
+        'id', pr.id, 'barcode', pr.barcode, 'name_en', pr.name_en, 'name_si', pr.name_si,
+        'produced',    coalesce(t.produced, 0),
+        'transferred', coalesce(t.transferred, 0),
+        'collected',   coalesce(t.collected, 0),
+        'balance_end', e.bal,
+        'balance_now', (nm.balances())->(pr.id::text)) order by pr.sort_order, pr.id), '[]'::jsonb)
+      from nm.products pr
+      left join lateral (
+        select sum(mi.qty) filter (where m.type = 'PRODUCTION') produced,
+               sum(mi.qty) filter (where m.type = 'TRANSFER')   transferred,
+               sum(mi.qty) filter (where m.type = 'COLLECTION') collected
+        from nm.movements m join nm.movement_items mi on mi.movement_id = m.id
+        where mi.product_id = pr.id and m.status = 'POSTED' and m.saved_at >= t0 and m.saved_at < t1) t on true
+      cross join lateral (
+        select jsonb_object_agg(l.code, coalesce((
+          select sum(case when m.to_location_id = l.id then mi.qty else -mi.qty end)
+          from nm.movements m join nm.movement_items mi on mi.movement_id = m.id
+          where mi.product_id = pr.id and m.status = 'POSTED' and m.saved_at < t1
+            and (m.to_location_id = l.id or m.from_location_id = l.id)), 0)) bal
+        from nm.locations l) e),
+    'movements', coalesce((select jsonb_agg(nm.movement_json(id) order by saved_at desc, id desc)
+                           from nm.movements where saved_at >= t0 and saved_at < t1), '[]'::jsonb),
+    'review', coalesce((select jsonb_agg(nm.movement_json(id) order by saved_at)
+                        from nm.movements where status = 'REVIEW'), '[]'::jsonb));
+end $$;
+
+-- ---------------------------------------------------------------- admin: staff
+create or replace function public.admin_list_staff(p jsonb default '{}'::jsonb) returns jsonb
+language plpgsql stable security definer set search_path = nm, public as $$
+declare s nm.staff := nm.need_role(array['ADMIN']);
+begin
+  return coalesce((select jsonb_agg(jsonb_build_object('user_id', user_id, 'username', username,
+           'full_name', full_name, 'role', role, 'active', active, 'created_at_lk', nm.lk(created_at))
+           order by (role = 'PENDING') desc, full_name) from nm.staff), '[]'::jsonb);
+end $$;
+
+-- p: {user_id, role?, full_name?, active?}
+create or replace function public.admin_update_staff(p jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare s nm.staff := nm.need_role(array['ADMIN']); v_uid uuid := (p->>'user_id')::uuid; t nm.staff;
+begin
+  select * into t from nm.staff where user_id = v_uid for update;
+  if t.user_id is null then raise exception 'NOT_FOUND: Staff member not found'; end if;
+  if p ? 'role' then
+    if upper(p->>'role') not in ('PENDING','STOREKEEPER','MANAGER','ADMIN') then
+      raise exception 'BAD_REQUEST: Unknown role';
+    end if;
+    if v_uid = s.user_id and upper(p->>'role') <> 'ADMIN' then
+      raise exception 'BAD_REQUEST: You cannot remove your own Admin role';
+    end if;
+    update nm.staff set role = upper(p->>'role') where user_id = v_uid;
+  end if;
+  if p ? 'full_name' and trim(p->>'full_name') <> '' then
+    update nm.staff set full_name = left(trim(p->>'full_name'), 80) where user_id = v_uid;
+  end if;
+  if p ? 'active' then
+    if v_uid = s.user_id and not (p->>'active')::boolean then
+      raise exception 'BAD_REQUEST: You cannot switch off your own account';
+    end if;
+    update nm.staff set active = (p->>'active')::boolean where user_id = v_uid;
+  end if;
+  return public.admin_list_staff('{}'::jsonb);
+end $$;
+
+-- p: {user_id, password}  (Admin sets a new password for a staff member)
+create or replace function public.admin_set_password(p jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public, extensions as $$
+declare s nm.staff := nm.need_role(array['ADMIN']); v_pw text := coalesce(p->>'password', '');
+begin
+  if length(v_pw) < 6 then raise exception 'BAD_REQUEST: Password must be at least 6 characters'; end if;
+  if not exists (select 1 from nm.staff where user_id = (p->>'user_id')::uuid) then
+    raise exception 'NOT_FOUND: Staff member not found';
+  end if;
+  update auth.users set encrypted_password = extensions.crypt(v_pw, extensions.gen_salt('bf')),
+                        updated_at = now()
+   where id = (p->>'user_id')::uuid;
+  return jsonb_build_object('ok', true);
+end $$;
+
+-- ---------------------------------------------------------------- admin: products
+-- p: {id?, barcode, name_en, name_si, active?, sort_order?}
+create or replace function public.admin_save_product(p jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare s nm.staff := nm.need_role(array['ADMIN']);
+        v_bc text := trim(coalesce(p->>'barcode', ''));
+        v_en text := trim(coalesce(p->>'name_en', ''));
+        v_si text := trim(coalesce(p->>'name_si', ''));
+        v_id bigint;
+begin
+  if v_bc !~ '^[\x20-\x7E]{3,40}$' then raise exception 'BAD_REQUEST: Barcode must be 3-40 plain characters'; end if;
+  if v_en = '' or v_si = '' then raise exception 'BAD_REQUEST: English and Sinhala names are required'; end if;
+  if exists (select 1 from nm.products where barcode = v_bc and id is distinct from nullif(p->>'id', '')::bigint) then
+    raise exception 'CONFLICT: Barcode % is already used by another product', v_bc;
+  end if;
+  if nullif(p->>'id', '') is null then
+    insert into nm.products (barcode, name_en, name_si, sort_order)
+    values (v_bc, v_en, v_si, coalesce((p->>'sort_order')::int, (select coalesce(max(sort_order), 0) + 1 from nm.products)))
+    returning id into v_id;
+  else
+    v_id := (p->>'id')::bigint;
+    update nm.products set barcode = v_bc, name_en = v_en, name_si = v_si,
+           active = coalesce((p->>'active')::boolean, active),
+           sort_order = coalesce((p->>'sort_order')::int, sort_order)
+     where id = v_id;
+    if not found then raise exception 'NOT_FOUND: Product not found'; end if;
+  end if;
+  return public.app_bootstrap('{}'::jsonb);
+end $$;
+
+-- ---------------------------------------------------------------- items added by Storekeeper (update 2)
+
+alter table nm.products add column if not exists created_by_name text;
+
+-- Storekeeper (or Admin) adds a NEW item. Editing / switching off items stays Admin-only.
+-- p: {name_en, name_si, barcode?}   (blank barcode -> next free NMxxxx code)
+create or replace function public.add_product(p jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare
+  s    nm.staff := nm.need_role(array['STOREKEEPER','ADMIN']);
+  v_bc text := trim(coalesce(p->>'barcode', ''));
+  v_en text := left(trim(coalesce(p->>'name_en', '')), 60);
+  v_si text := left(trim(coalesce(p->>'name_si', '')), 60);
+  v_id bigint;
+  ex   nm.products;
+begin
+  if v_en = '' or v_si = '' then
+    raise exception 'BAD_REQUEST: English and Sinhala names are both required';
+  end if;
+  perform pg_advisory_xact_lock(515151);   -- two phones adding at once get different codes
+  select * into ex from nm.products where lower(name_en) = lower(v_en) or name_si = v_si limit 1;
+  if found then
+    raise exception 'CONFLICT: % (%) already exists with barcode %', ex.name_en, ex.name_si, ex.barcode;
+  end if;
+  if v_bc = '' then
+    select 'NM' || (coalesce(max(substring(barcode from '^NM(\d+)$')::int), 1000) + 1)
+      into v_bc from nm.products;
+  end if;
+  if v_bc !~ '^[\x20-\x7E]{3,40}$' then
+    raise exception 'BAD_REQUEST: Barcode must be 3-40 plain characters';
+  end if;
+  select * into ex from nm.products where barcode = v_bc;
+  if found then
+    raise exception 'CONFLICT: Barcode % is already used by %', v_bc, ex.name_en;
+  end if;
+  insert into nm.products (barcode, name_en, name_si, sort_order, created_by_name)
+  values (v_bc, v_en, v_si, (select coalesce(max(sort_order), 0) + 1 from nm.products), s.full_name)
+  returning id into v_id;
+  return public.app_bootstrap('{}'::jsonb) || jsonb_build_object('added',
+    (select jsonb_build_object('id', id, 'barcode', barcode, 'name_en', name_en, 'name_si', name_si)
+       from nm.products where id = v_id));
+end $$;
+
+revoke all on function public.add_product(jsonb) from public;
+revoke all on function public.add_product(jsonb) from anon;
+grant execute on function public.add_product(jsonb) to authenticated;
+
+
+-- ---------------------------------------------------------------- permissions
+-- Only signed-in users may call the API functions; nobody may touch nm.* tables directly.
+do $$
+declare f text;
+begin
+  foreach f in array array[
+    'app_bootstrap(jsonb)', 'post_movement(jsonb)', 'resolve_review(jsonb)', 'recent_movements(jsonb)',
+    'report(jsonb)', 'admin_list_staff(jsonb)', 'admin_update_staff(jsonb)', 'admin_set_password(jsonb)',
+    'admin_save_product(jsonb)'] loop
+    execute format('revoke all on function public.%s from public', f);
+    execute format('revoke all on function public.%s from anon', f);
+    execute format('grant execute on function public.%s to authenticated', f);
+  end loop;
+end $$;
+revoke all on all tables in schema nm from public;
+revoke all on all functions in schema nm from public;
+
+-- ================================================================ update 3: direct to Shop
+
+insert into nm.locations values
+  (4, 'TRANSIT', 'In transit to Shop', 'සාප්පුවට යමින්', 4),
+  (5, 'LOSS',    'Written off',        'අලාභ ලෙස සටහන් කළ', 5)
+on conflict (id) do nothing;
+
+alter table nm.staff drop constraint if exists staff_role_check;
+alter table nm.staff add constraint staff_role_check
+  check (role in ('PENDING','STOREKEEPER','MANAGER','CASHIER','ADMIN'));
+
+alter table nm.movements drop constraint if exists movements_type_check;
+alter table nm.movements add constraint movements_type_check
+  check (type in ('PRODUCTION','TRANSFER','COLLECTION','DISPATCH','RECEIPT','ADJUST'));
+
+alter table nm.movements add column if not exists bill_no          text;
+alter table nm.movements add column if not exists dispatch_id      bigint references nm.movements(id);
+alter table nm.movements add column if not exists dispatch_state   text;   -- IN_TRANSIT / RECEIVED / DIFFERENCE / CLOSED
+alter table nm.movements add column if not exists received_by_name text;
+create unique index if not exists movements_bill_no_uq     on nm.movements (bill_no) where bill_no is not null;
+create unique index if not exists movements_one_receipt_uq on nm.movements (dispatch_id) where type = 'RECEIPT';
+
+-- ---------------------------------------------------------------- movement as JSON (adds bill / receipt info)
+create or replace function nm.movement_json(p_id bigint) returns jsonb
+language sql stable security definer set search_path = nm, public as $$
+  select jsonb_build_object(
+    'id', m.id, 'request_id', m.request_id, 'type', m.type, 'status', m.status,
+    'from', coalesce(lf.code, 'BAKERY'), 'to', lt.code,
+    'user_id', m.user_id, 'user_name', m.staff_name, 'user_role', st.role,
+    'note', m.note,
+    'saved_at_lk', nm.lk(m.saved_at), 'received_at_lk', nm.lk(m.received_at),
+    'posted_at_lk', nm.lk(m.posted_at), 'was_offline', m.was_offline,
+    'review_reason', m.review_reason, 'resolved_by_name', m.resolved_by_name,
+    'resolved_at_lk', nm.lk(m.resolved_at), 'resolve_note', m.resolve_note,
+    'bill_no', coalesce(m.bill_no, (select d.bill_no from nm.movements d where d.id = m.dispatch_id)),
+    'dispatch_state', m.dispatch_state,
+    'received_by_name', m.received_by_name,
+    'receipt', (select jsonb_build_object('id', r.id, 'received_by_name', r.received_by_name,
+                       'user_name', r.staff_name, 'saved_at_lk', nm.lk(r.saved_at), 'note', r.note)
+                  from nm.movements r where r.dispatch_id = m.id and r.type = 'RECEIPT'),
+    'items', case when m.type = 'RECEIPT' then coalesce((
+        select jsonb_agg(jsonb_build_object('product_id', p.id, 'barcode', p.barcode, 'name_en', p.name_en,
+                         'name_si', p.name_si, 'sent', di.qty, 'qty', coalesce(ri.qty, 0)) order by p.sort_order, p.id)
+        from nm.movement_items di join nm.products p on p.id = di.product_id
+        left join nm.movement_items ri on ri.movement_id = m.id and ri.product_id = di.product_id
+        where di.movement_id = m.dispatch_id), '[]'::jsonb)
+      else coalesce((
+        select jsonb_agg(jsonb_build_object('product_id', p.id, 'barcode', p.barcode,
+                         'name_en', p.name_en, 'name_si', p.name_si, 'qty', mi.qty) order by p.sort_order, p.id)
+        from nm.movement_items mi join nm.products p on p.id = mi.product_id
+        where mi.movement_id = m.id), '[]'::jsonb) end)
+  from nm.movements m
+  join nm.staff st on st.user_id = m.user_id
+  left join nm.locations lf on lf.id = m.from_location_id
+  join nm.locations lt on lt.id = m.to_location_id
+  where m.id = p_id
+$$;
+
+-- ---------------------------------------------------------------- bootstrap (adds open delivery notes for the Shop)
+create or replace function public.app_bootstrap(p jsonb default '{}'::jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare s nm.staff := nm.me(); res jsonb;
+begin
+  res := jsonb_build_object(
+    'me', jsonb_build_object('user_id', s.user_id, 'username', s.username,
+                             'full_name', s.full_name, 'role', s.role),
+    'server_time_lk', nm.lk(now()), 'timezone', 'Asia/Colombo');
+  if s.role = 'PENDING' then
+    return res;
+  end if;
+  return res || jsonb_build_object(
+    'locations', (select jsonb_agg(to_jsonb(l) order by l.sort_order) from nm.locations l),
+    'products',  (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'barcode', barcode,
+                     'name_en', name_en, 'name_si', name_si, 'sort_order', sort_order, 'active', active)
+                     order by sort_order, id), '[]'::jsonb)
+                  from nm.products where active or s.role = 'ADMIN'),
+    'balances',  nm.balances(),
+    'review_count', (select count(*) from nm.movements
+                      where (status = 'REVIEW' or dispatch_state = 'DIFFERENCE')
+                        and (s.role = 'ADMIN' or user_id = s.user_id)),
+    'open_dispatches', case when s.role in ('MANAGER','CASHIER','ADMIN') then coalesce((
+        select jsonb_agg(nm.movement_json(x.id) order by x.saved_at desc)
+        from (select id, saved_at from nm.movements
+               where type = 'DISPATCH' and dispatch_state = 'IN_TRANSIT' and status <> 'CANCELLED'
+               order by saved_at desc limit 100) x), '[]'::jsonb) else '[]'::jsonb end);
+end $$;
+
+-- ---------------------------------------------------------------- post a movement (all types)
+create or replace function public.post_movement(p jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare
+  s       nm.staff := nm.me();
+  v_type  text := upper(coalesce(p->>'type', ''));
+  v_rid   uuid;
+  v_note  text := left(trim(coalesce(p->>'note', '')), 500);
+  v_saved timestamptz;
+  v_off   boolean := coalesce((p->>'offline')::boolean, false);
+  v_bill  text := upper(trim(coalesce(p->>'bill_no', '')));
+  v_recv  text := left(trim(coalesce(p->>'received_by', '')), 80);
+  v_from  int;
+  v_to    int;
+  v_lines jsonb;
+  v_short jsonb;
+  v_mid   bigint;
+  v_sent  int;
+  v_diff  boolean;
+  k       text;
+  ex      nm.movements;
+  d       nm.movements;
+begin
+  if v_type = 'PRODUCTION' then
+    perform nm.need_role(array['STOREKEEPER']); v_from := null; v_to := 1;
+  elsif v_type = 'TRANSFER' then
+    perform nm.need_role(array['STOREKEEPER']); v_from := 1; v_to := 2;
+  elsif v_type = 'COLLECTION' then
+    perform nm.need_role(array['MANAGER']); v_from := 2; v_to := 3;
+    if v_note = '' then raise exception 'BAD_REQUEST: A collection note is required'; end if;
+  elsif v_type = 'DISPATCH' then
+    perform nm.need_role(array['STOREKEEPER','MANAGER']); v_from := 1; v_to := 4;
+    if v_bill !~ '^DN[0-9A-Z-]{4,30}$' then raise exception 'BAD_REQUEST: Delivery note number is missing'; end if;
+  elsif v_type = 'RECEIPT' then
+    perform nm.need_role(array['MANAGER','CASHIER']); v_from := 4; v_to := 3;
+    if v_recv = '' then raise exception 'BAD_REQUEST: Write the name of the person who received the goods'; end if;
+    if v_bill = '' then raise exception 'BAD_REQUEST: Scan the delivery note barcode'; end if;
+  else
+    raise exception 'BAD_REQUEST: Unknown movement type';
+  end if;
+
+  begin
+    v_rid := (p->>'request_id')::uuid;
+  exception when others then
+    raise exception 'BAD_REQUEST: request_id must be a UUID';
+  end;
+  if v_rid is null then raise exception 'BAD_REQUEST: request_id is required'; end if;
+  begin
+    v_saved := coalesce((p->>'saved_at')::timestamptz, now());
+  exception when others then
+    v_saved := now();
+  end;
+  if v_saved > now() + interval '5 minutes' then v_saved := now(); end if;
+
+  -- the same save arriving twice is counted once
+  perform pg_advisory_xact_lock(hashtextextended(v_rid::text, 7));
+  select * into ex from nm.movements where request_id = v_rid;
+  if found then
+    if ex.user_id <> s.user_id or ex.type <> v_type then
+      raise exception 'CONFLICT: This entry ID was already used for a different save';
+    end if;
+    return jsonb_build_object('duplicate', true, 'status', ex.status, 'movement', nm.movement_json(ex.id));
+  end if;
+
+  -- ------------------------------------------------ Shop receives a delivery note
+  if v_type = 'RECEIPT' then
+    perform pg_advisory_xact_lock(hashtextextended('bill:' || v_bill, 7));
+    select * into d from nm.movements where bill_no = v_bill and type = 'DISPATCH' for update;
+    if d.id is null then
+      raise exception 'WAIT: Delivery note % is not on the server yet. It will be checked again automatically.', v_bill;
+    end if;
+    if d.status = 'REVIEW' then
+      raise exception 'WAIT: Delivery note % is waiting for Admin review. It will be received automatically after that.', v_bill;
+    end if;
+    if d.status = 'CANCELLED' then
+      raise exception 'CONFLICT: Delivery note % was cancelled by the Admin', v_bill;
+    end if;
+    select * into ex from nm.movements where dispatch_id = d.id and type = 'RECEIPT';
+    if found then
+      raise exception 'CONFLICT: Delivery note % was already received by % at %', v_bill, ex.received_by_name, nm.lk(ex.saved_at);
+    end if;
+    v_lines := nm.parse_lines(p->'items', true);
+    for k in select jsonb_object_keys(v_lines) loop
+      v_sent := null;
+      select qty into v_sent from nm.movement_items where movement_id = d.id and product_id = k::bigint;
+      if v_sent is null then
+        raise exception 'BAD_REQUEST: An item that is not on delivery note % was counted', v_bill;
+      end if;
+      if (v_lines->>k)::int > v_sent then
+        raise exception 'BAD_REQUEST: Counted % but only % were sent. Please count again.', v_lines->>k, v_sent;
+      end if;
+    end loop;
+    v_diff := exists (select 1 from nm.movement_items di where di.movement_id = d.id
+                       and di.qty <> coalesce((v_lines->>di.product_id::text)::int, 0));
+    if v_lines <> '{}'::jsonb then
+      v_short := nm.lock_and_check(4, 3, v_lines);
+      if jsonb_array_length(v_short) > 0 then
+        raise exception 'CONFLICT: In-transit stock does not match delivery note %. Ask the Admin.', v_bill;
+      end if;
+    end if;
+    insert into nm.movements (request_id, type, from_location_id, to_location_id, user_id, staff_name, note,
+                              saved_at, posted_at, status, was_offline, dispatch_id, received_by_name)
+    values (v_rid, 'RECEIPT', 4, 3, s.user_id, s.full_name, v_note, v_saved, now(), 'POSTED', v_off, d.id, v_recv)
+    returning id into v_mid;
+    insert into nm.movement_items (movement_id, product_id, qty)
+    select v_mid, k2::bigint, (v_lines->>k2)::int from jsonb_object_keys(v_lines) k2;
+    if v_lines <> '{}'::jsonb then
+      perform nm.apply_lines(4, 3, v_lines);
+    end if;
+    update nm.movements set dispatch_state = case when v_diff then 'DIFFERENCE' else 'RECEIVED' end where id = d.id;
+    return jsonb_build_object('duplicate', false, 'status', 'POSTED', 'difference', v_diff,
+                              'movement', nm.movement_json(v_mid));
+  end if;
+
+  -- ------------------------------------------------ all other movements
+  v_lines := nm.parse_lines(p->'items');
+  if v_type = 'DISPATCH' and exists (select 1 from nm.movements where bill_no = v_bill) then
+    raise exception 'CONFLICT: Delivery note number % is already used', v_bill;
+  end if;
+  v_short := nm.lock_and_check(v_from, v_to, v_lines);
+  if jsonb_array_length(v_short) > 0 and not v_off then
+    return jsonb_build_object('duplicate', false, 'status', 'REJECTED', 'shortages', v_short);
+  end if;
+
+  insert into nm.movements (request_id, type, from_location_id, to_location_id, user_id, staff_name,
+                            note, saved_at, posted_at, status, was_offline, review_reason, bill_no, dispatch_state)
+  values (v_rid, v_type, v_from, v_to, s.user_id, s.full_name, v_note, v_saved,
+          case when jsonb_array_length(v_short) = 0 then now() end,
+          case when jsonb_array_length(v_short) = 0 then 'POSTED' else 'REVIEW' end,
+          v_off,
+          case when jsonb_array_length(v_short) > 0 then
+            (select string_agg(format('%s: needed %s, only %s available when synced',
+                     x->>'name_en', x->>'requested', x->>'available'), '; ')
+               from jsonb_array_elements(v_short) x) end,
+          case when v_type = 'DISPATCH' then v_bill end,
+          case when v_type = 'DISPATCH' then 'IN_TRANSIT' end)
+  returning id into v_mid;
+
+  insert into nm.movement_items (movement_id, product_id, qty)
+  select v_mid, k3::bigint, (v_lines->>k3)::int from jsonb_object_keys(v_lines) k3;
+
+  if jsonb_array_length(v_short) = 0 then
+    perform nm.apply_lines(v_from, v_to, v_lines);
+    return jsonb_build_object('duplicate', false, 'status', 'POSTED', 'movement', nm.movement_json(v_mid));
+  end if;
+  return jsonb_build_object('duplicate', false, 'status', 'REVIEW', 'shortages', v_short,
+                            'movement', nm.movement_json(v_mid));
+end $$;
+
+-- ---------------------------------------------------------------- look up a delivery note by its barcode
+create or replace function public.lookup_dispatch(p jsonb) returns jsonb
+language plpgsql stable security definer set search_path = nm, public as $$
+declare s nm.staff := nm.me(); v_id bigint;
+begin
+  if s.role = 'PENDING' then raise exception 'FORBIDDEN: Waiting for the Admin to give you a role'; end if;
+  select id into v_id from nm.movements
+   where type = 'DISPATCH' and bill_no = upper(trim(coalesce(p->>'bill_no', '')));
+  if v_id is null then
+    raise exception 'NOT_FOUND: No delivery note %', upper(trim(coalesce(p->>'bill_no', '')));
+  end if;
+  return nm.movement_json(v_id);
+end $$;
+
+-- ---------------------------------------------------------------- Admin: settle a delivery note received short
+-- p: {movement_id (the DISPATCH), action: "RETURN" | "WRITE_OFF", note}
+create or replace function public.resolve_difference(p jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare
+  s nm.staff := nm.need_role(array['ADMIN']);
+  d nm.movements;
+  v_lines jsonb;
+  v_short jsonb;
+  v_to int;
+  v_mid bigint;
+  v_action text := upper(coalesce(p->>'action', ''));
+begin
+  select * into d from nm.movements where id = (p->>'movement_id')::bigint and type = 'DISPATCH' for update;
+  if d.id is null then raise exception 'NOT_FOUND: Delivery note not found'; end if;
+  if d.dispatch_state is distinct from 'DIFFERENCE' then
+    raise exception 'CONFLICT: This delivery note has no open difference';
+  end if;
+  v_to := case v_action when 'RETURN' then 1 when 'WRITE_OFF' then 5 end;
+  if v_to is null then raise exception 'BAD_REQUEST: action must be RETURN or WRITE_OFF'; end if;
+  select coalesce(jsonb_object_agg(di.product_id::text, di.qty - coalesce(ri.qty, 0)), '{}'::jsonb) into v_lines
+    from nm.movement_items di
+    left join nm.movements r on r.dispatch_id = d.id and r.type = 'RECEIPT'
+    left join nm.movement_items ri on ri.movement_id = r.id and ri.product_id = di.product_id
+   where di.movement_id = d.id and di.qty - coalesce(ri.qty, 0) > 0;
+  if v_lines <> '{}'::jsonb then
+    v_short := nm.lock_and_check(4, v_to, v_lines);
+    if jsonb_array_length(v_short) > 0 then
+      raise exception 'CONFLICT: In-transit stock is lower than expected. Please check the report.';
+    end if;
+    insert into nm.movements (request_id, type, from_location_id, to_location_id, user_id, staff_name, note,
+                              saved_at, posted_at, status, dispatch_id)
+    values (gen_random_uuid(), 'ADJUST', 4, v_to, s.user_id, s.full_name,
+            left(format('%s for delivery note %s. %s',
+                        case v_action when 'RETURN' then 'Returned to Production Store' else 'Written off' end,
+                        d.bill_no, coalesce(p->>'note', '')), 500),
+            now(), now(), 'POSTED', d.id)
+    returning id into v_mid;
+    insert into nm.movement_items (movement_id, product_id, qty)
+    select v_mid, k::bigint, (v_lines->>k)::int from jsonb_object_keys(v_lines) k;
+    perform nm.apply_lines(4, v_to, v_lines);
+  end if;
+  update nm.movements set dispatch_state = 'CLOSED', resolved_by_name = s.full_name, resolved_at = now(),
+         resolve_note = left(coalesce(p->>'note', ''), 500)
+   where id = d.id;
+  return jsonb_build_object('status', 'CLOSED', 'movement', nm.movement_json(d.id), 'balances', nm.balances());
+end $$;
+
+-- ---------------------------------------------------------------- Admin report (adds direct-to-Shop figures)
+create or replace function public.report(p jsonb default '{}'::jsonb) returns jsonb
+language plpgsql stable security definer set search_path = nm, public as $$
+declare
+  s      nm.staff := nm.need_role(array['ADMIN']);
+  d_from date := coalesce(nullif(p->>'from', '')::date, nm.today_lk());
+  d_to   date := coalesce(nullif(p->>'to', '')::date, nm.today_lk());
+  t0     timestamptz;
+  t1     timestamptz;
+begin
+  if d_from > d_to then raise exception 'BAD_REQUEST: From date must be on or before To date'; end if;
+  t0 := (d_from::timestamp) at time zone 'Asia/Colombo';
+  t1 := ((d_to + 1)::timestamp) at time zone 'Asia/Colombo';
+  return jsonb_build_object(
+    'from', d_from, 'to', d_to, 'timezone', 'Asia/Colombo', 'generated_at_lk', nm.lk(now()),
+    'locations', (select jsonb_agg(to_jsonb(l) order by l.sort_order) from nm.locations l),
+    'products', (
+      select coalesce(jsonb_agg(jsonb_build_object(
+        'id', pr.id, 'barcode', pr.barcode, 'name_en', pr.name_en, 'name_si', pr.name_si,
+        'produced',        coalesce(t.produced, 0),
+        'transferred',     coalesce(t.transferred, 0),
+        'collected',       coalesce(t.collected, 0),
+        'dispatched',      coalesce(t.dispatched, 0),
+        'received_direct', coalesce(t.received_direct, 0),
+        'balance_end', e.bal,
+        'balance_now', (nm.balances())->(pr.id::text)) order by pr.sort_order, pr.id), '[]'::jsonb)
+      from nm.products pr
+      left join lateral (
+        select sum(mi.qty) filter (where m.type = 'PRODUCTION') produced,
+               sum(mi.qty) filter (where m.type = 'TRANSFER')   transferred,
+               sum(mi.qty) filter (where m.type = 'COLLECTION') collected,
+               sum(mi.qty) filter (where m.type = 'DISPATCH')   dispatched,
+               sum(mi.qty) filter (where m.type = 'RECEIPT')    received_direct
+        from nm.movements m join nm.movement_items mi on mi.movement_id = m.id
+        where mi.product_id = pr.id and m.status = 'POSTED' and m.saved_at >= t0 and m.saved_at < t1) t on true
+      cross join lateral (
+        select jsonb_object_agg(l.code, coalesce((
+          select sum(case when m.to_location_id = l.id then mi.qty else -mi.qty end)
+          from nm.movements m join nm.movement_items mi on mi.movement_id = m.id
+          where mi.product_id = pr.id and m.status = 'POSTED' and m.saved_at < t1
+            and (m.to_location_id = l.id or m.from_location_id = l.id)), 0)) bal
+        from nm.locations l) e),
+    'movements', coalesce((select jsonb_agg(nm.movement_json(id) order by saved_at desc, id desc)
+                           from nm.movements where saved_at >= t0 and saved_at < t1), '[]'::jsonb),
+    'review', coalesce((select jsonb_agg(nm.movement_json(id) order by saved_at)
+                        from nm.movements where status = 'REVIEW'), '[]'::jsonb),
+    'in_transit', coalesce((select jsonb_agg(nm.movement_json(id) order by saved_at)
+                            from nm.movements where type = 'DISPATCH' and status = 'POSTED'
+                              and dispatch_state = 'IN_TRANSIT'), '[]'::jsonb),
+    'differences', coalesce((select jsonb_agg(nm.movement_json(id) order by saved_at)
+                             from nm.movements where type = 'DISPATCH' and dispatch_state = 'DIFFERENCE'), '[]'::jsonb));
+end $$;
+
+-- ---------------------------------------------------------------- Admin: staff roles (adds CASHIER)
+create or replace function public.admin_update_staff(p jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare s nm.staff := nm.need_role(array['ADMIN']); v_uid uuid := (p->>'user_id')::uuid; t nm.staff;
+begin
+  select * into t from nm.staff where user_id = v_uid for update;
+  if t.user_id is null then raise exception 'NOT_FOUND: Staff member not found'; end if;
+  if p ? 'role' then
+    if upper(p->>'role') not in ('PENDING','STOREKEEPER','MANAGER','CASHIER','ADMIN') then
+      raise exception 'BAD_REQUEST: Unknown role';
+    end if;
+    if v_uid = s.user_id and upper(p->>'role') <> 'ADMIN' then
+      raise exception 'BAD_REQUEST: You cannot remove your own Admin role';
+    end if;
+    update nm.staff set role = upper(p->>'role') where user_id = v_uid;
+  end if;
+  if p ? 'full_name' and trim(p->>'full_name') <> '' then
+    update nm.staff set full_name = left(trim(p->>'full_name'), 80) where user_id = v_uid;
+  end if;
+  if p ? 'active' then
+    if v_uid = s.user_id and not (p->>'active')::boolean then
+      raise exception 'BAD_REQUEST: You cannot switch off your own account';
+    end if;
+    update nm.staff set active = (p->>'active')::boolean where user_id = v_uid;
+  end if;
+  return public.admin_list_staff('{}'::jsonb);
+end $$;
+
+do $$
+declare f text;
+begin
+  foreach f in array array['lookup_dispatch(jsonb)', 'resolve_difference(jsonb)', 'post_movement(jsonb)',
+                           'report(jsonb)', 'app_bootstrap(jsonb)', 'admin_update_staff(jsonb)'] loop
+    execute format('revoke all on function public.%s from public', f);
+    execute format('revoke all on function public.%s from anon', f);
+    execute format('grant execute on function public.%s to authenticated', f);
+  end loop;
+end $$;
+revoke all on all functions in schema nm from public;
+
+
+-- ================================================================ update 5: branches
+
+alter table nm.locations add column if not exists kind   text not null default 'CORE';
+alter table nm.locations add column if not exists active boolean not null default true;
+alter table nm.locations add column if not exists created_by_name text;
+update nm.locations set kind = 'SYSTEM' where code in ('TRANSIT','LOSS') and kind = 'CORE';
+
+alter table nm.movements add column if not exists destination_location_id int references nm.locations(id);
+alter table nm.movements add column if not exists driver_name text;
+alter table nm.movements add column if not exists vehicle_no  text;
+alter table nm.movements add column if not exists preset_name text;
+
+create table if not exists nm.presets (
+  id              bigint generated always as identity primary key,
+  name            text not null unique,
+  active          boolean not null default true,
+  created_by_name text,
+  created_at      timestamptz not null default now()
+);
+create table if not exists nm.preset_items (
+  preset_id  bigint not null references nm.presets(id) on delete cascade,
+  product_id bigint not null references nm.products(id),
+  sort       int not null default 0,
+  primary key (preset_id, product_id)
+);
+revoke all on all tables in schema nm from public;
+
+create or replace function nm.movement_json(p_id bigint) returns jsonb
+language sql stable security definer set search_path = nm, public as $$
+  select jsonb_build_object(
+    'id', m.id, 'request_id', m.request_id, 'type', m.type, 'status', m.status,
+    'from', coalesce(lf.code, 'BAKERY'), 'to', lt.code,
+    'user_id', m.user_id, 'user_name', m.staff_name, 'user_role', st.role,
+    'note', m.note,
+    'saved_at_lk', nm.lk(m.saved_at), 'received_at_lk', nm.lk(m.received_at),
+    'posted_at_lk', nm.lk(m.posted_at), 'was_offline', m.was_offline,
+    'review_reason', m.review_reason, 'resolved_by_name', m.resolved_by_name,
+    'resolved_at_lk', nm.lk(m.resolved_at), 'resolve_note', m.resolve_note,
+    'bill_no', coalesce(m.bill_no, (select d.bill_no from nm.movements d where d.id = m.dispatch_id)),
+    'dispatch_state', m.dispatch_state,
+    'received_by_name', m.received_by_name,
+    'dest', coalesce(ld.code, case when m.type = 'DISPATCH' then 'SHOP' end),
+    'dest_name', coalesce(ld.name_en, case when m.type = 'DISPATCH' then 'Shop' end),
+    'dest_name_si', coalesce(ld.name_si, case when m.type = 'DISPATCH' then 'සාප්පුව' end),
+    'driver', m.driver_name, 'vehicle', m.vehicle_no, 'preset_name', m.preset_name,
+    'receipt', (select jsonb_build_object('id', r.id, 'received_by_name', r.received_by_name,
+                       'user_name', r.staff_name, 'user_id', r.user_id,
+                       'username', (select username from nm.staff where user_id = r.user_id),
+                       'user_role', (select role from nm.staff where user_id = r.user_id),
+                       'saved_at_lk', nm.lk(r.saved_at), 'received_at_lk', nm.lk(r.received_at), 'note', r.note,
+                       'items', (select coalesce(jsonb_agg(jsonb_build_object('product_id', ri2.product_id, 'qty', ri2.qty)), '[]'::jsonb)
+                                   from nm.movement_items ri2 where ri2.movement_id = r.id))
+                  from nm.movements r where r.dispatch_id = m.id and r.type = 'RECEIPT'),
+    'items', case when m.type = 'RECEIPT' then coalesce((
+        select jsonb_agg(jsonb_build_object('product_id', p.id, 'barcode', p.barcode, 'name_en', p.name_en,
+                         'name_si', p.name_si, 'sent', di.qty, 'qty', coalesce(ri.qty, 0)) order by p.sort_order, p.id)
+        from nm.movement_items di join nm.products p on p.id = di.product_id
+        left join nm.movement_items ri on ri.movement_id = m.id and ri.product_id = di.product_id
+        where di.movement_id = m.dispatch_id), '[]'::jsonb)
+      else coalesce((
+        select jsonb_agg(jsonb_build_object('product_id', p.id, 'barcode', p.barcode,
+                         'name_en', p.name_en, 'name_si', p.name_si, 'qty', mi.qty) order by p.sort_order, p.id)
+        from nm.movement_items mi join nm.products p on p.id = mi.product_id
+        where mi.movement_id = m.id), '[]'::jsonb) end)
+  from nm.movements m
+  join nm.staff st on st.user_id = m.user_id
+  left join nm.locations lf on lf.id = m.from_location_id
+  join nm.locations lt on lt.id = m.to_location_id
+  left join nm.locations ld on ld.id = m.destination_location_id
+  where m.id = p_id
+$$;
+
+create or replace function public.app_bootstrap(p jsonb default '{}'::jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare s nm.staff := nm.me(); res jsonb;
+begin
+  res := jsonb_build_object(
+    'me', jsonb_build_object('user_id', s.user_id, 'username', s.username,
+                             'full_name', s.full_name, 'role', s.role),
+    'server_time_lk', nm.lk(now()), 'timezone', 'Asia/Colombo');
+  if s.role = 'PENDING' then
+    return res;
+  end if;
+  return res || jsonb_build_object(
+    'locations', (select jsonb_agg(to_jsonb(l) order by l.sort_order) from nm.locations l),
+    'products',  (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'barcode', barcode,
+                     'name_en', name_en, 'name_si', name_si, 'sort_order', sort_order, 'active', active)
+                     order by sort_order, id), '[]'::jsonb)
+                  from nm.products where active or s.role = 'ADMIN'),
+    'balances',  nm.balances(),
+    'branches',  (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'code', code, 'name_en', name_en,
+                     'name_si', name_si, 'active', active) order by sort_order, id), '[]'::jsonb)
+                  from nm.locations where kind = 'BRANCH' and (active or s.role in ('ADMIN','STOREKEEPER'))),
+    'presets',   case when s.role in ('ADMIN','STOREKEEPER') then (
+                   select coalesce(jsonb_agg(jsonb_build_object('id', pr.id, 'name', pr.name, 'active', pr.active,
+                       'created_by_name', pr.created_by_name,
+                       'product_ids', coalesce((select jsonb_agg(pi.product_id order by pi.sort, pi.product_id)
+                                                from nm.preset_items pi where pi.preset_id = pr.id), '[]'::jsonb))
+                       order by pr.name), '[]'::jsonb) from nm.presets pr) else '[]'::jsonb end,
+    'review_count', (select count(*) from nm.movements
+                      where (status = 'REVIEW' or dispatch_state = 'DIFFERENCE')
+                        and (s.role = 'ADMIN' or user_id = s.user_id)),
+    'open_dispatches', case when s.role in ('MANAGER','CASHIER','ADMIN') then coalesce((
+        select jsonb_agg(nm.movement_json(x.id) order by x.saved_at desc)
+        from (select id, saved_at from nm.movements
+               where type = 'DISPATCH' and dispatch_state = 'IN_TRANSIT' and status <> 'CANCELLED'
+               order by saved_at desc limit 100) x), '[]'::jsonb) else '[]'::jsonb end);
+end $$;
+
+create or replace function public.post_movement(p jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare
+  s       nm.staff := nm.me();
+  v_type  text := upper(coalesce(p->>'type', ''));
+  v_rid   uuid;
+  v_note  text := left(trim(coalesce(p->>'note', '')), 500);
+  v_saved timestamptz;
+  v_off   boolean := coalesce((p->>'offline')::boolean, false);
+  v_bill  text := upper(trim(coalesce(p->>'bill_no', '')));
+  v_recv  text := left(trim(coalesce(p->>'received_by', '')), 80);
+  v_from  int;
+  v_to    int;
+  v_lines jsonb;
+  v_short jsonb;
+  v_mid   bigint;
+  v_sent  int;
+  v_diff  boolean;
+  k       text;
+  ex      nm.movements;
+  d       nm.movements;
+  v_dest  int := 3;
+  v_dcode text := upper(trim(coalesce(nullif(p->>'destination', ''), 'SHOP')));
+  v_drv   text := left(trim(coalesce(p->>'driver', '')), 80);
+  v_veh   text := left(trim(coalesce(p->>'vehicle', '')), 30);
+  v_pre   text := left(trim(coalesce(p->>'preset_name', '')), 80);
+  br      nm.locations;
+begin
+  if v_type = 'PRODUCTION' then
+    perform nm.need_role(array['STOREKEEPER']); v_from := null; v_to := 1;
+  elsif v_type = 'TRANSFER' then
+    perform nm.need_role(array['STOREKEEPER']); v_from := 1; v_to := 2;
+  elsif v_type = 'COLLECTION' then
+    perform nm.need_role(array['MANAGER']); v_from := 2; v_to := 3;
+    if v_note = '' then raise exception 'BAD_REQUEST: A collection note is required'; end if;
+  elsif v_type = 'DISPATCH' then
+    v_from := 1; v_to := 4;
+    if v_dcode = 'SHOP' then
+      perform nm.need_role(array['STOREKEEPER','MANAGER']);
+    else
+      perform nm.need_role(array['STOREKEEPER']);
+      select * into br from nm.locations where code = v_dcode and kind = 'BRANCH';
+      if br.id is null then raise exception 'BAD_REQUEST: Unknown branch %', v_dcode; end if;
+      if not br.active then raise exception 'BAD_REQUEST: Branch % is switched off', br.name_en; end if;
+      if v_drv = '' then raise exception 'BAD_REQUEST: Write the driver''s name'; end if;
+      v_dest := br.id;
+    end if;
+    if v_bill !~ '^(DN|BR)[0-9A-Z-]{4,30}$' then raise exception 'BAD_REQUEST: Bill number is missing'; end if;
+  elsif v_type = 'RECEIPT' then
+    perform nm.need_role(array['MANAGER','CASHIER']); v_from := 4; v_to := 3;
+    if v_recv = '' then raise exception 'BAD_REQUEST: Write the name of the person who received the goods'; end if;
+    if v_bill = '' then raise exception 'BAD_REQUEST: Scan the delivery note barcode'; end if;
+  else
+    raise exception 'BAD_REQUEST: Unknown movement type';
+  end if;
+
+  begin
+    v_rid := (p->>'request_id')::uuid;
+  exception when others then
+    raise exception 'BAD_REQUEST: request_id must be a UUID';
+  end;
+  if v_rid is null then raise exception 'BAD_REQUEST: request_id is required'; end if;
+  begin
+    v_saved := coalesce((p->>'saved_at')::timestamptz, now());
+  exception when others then
+    v_saved := now();
+  end;
+  if v_saved > now() + interval '5 minutes' then v_saved := now(); end if;
+
+  -- the same save arriving twice is counted once
+  perform pg_advisory_xact_lock(hashtextextended(v_rid::text, 7));
+  select * into ex from nm.movements where request_id = v_rid;
+  if found then
+    if ex.user_id <> s.user_id or ex.type <> v_type then
+      raise exception 'CONFLICT: This entry ID was already used for a different save';
+    end if;
+    return jsonb_build_object('duplicate', true, 'status', ex.status, 'movement', nm.movement_json(ex.id));
+  end if;
+
+  -- ------------------------------------------------ Shop receives a delivery note
+  if v_type = 'RECEIPT' then
+    perform pg_advisory_xact_lock(hashtextextended('bill:' || v_bill, 7));
+    select * into d from nm.movements where bill_no = v_bill and type = 'DISPATCH' for update;
+    if d.id is null then
+      raise exception 'WAIT: Delivery note % is not on the server yet. It will be checked again automatically.', v_bill;
+    end if;
+    if d.status = 'REVIEW' then
+      raise exception 'WAIT: Delivery note % is waiting for Admin review. It will be received automatically after that.', v_bill;
+    end if;
+    if d.status = 'CANCELLED' then
+      raise exception 'CONFLICT: Delivery note % was cancelled by the Admin', v_bill;
+    end if;
+    select * into ex from nm.movements where dispatch_id = d.id and type = 'RECEIPT';
+    if found then
+      raise exception 'CONFLICT: Delivery note % was already received by % at %', v_bill, ex.received_by_name, nm.lk(ex.saved_at);
+    end if;
+    v_lines := nm.parse_lines(p->'items', true);
+    for k in select jsonb_object_keys(v_lines) loop
+      v_sent := null;
+      select qty into v_sent from nm.movement_items where movement_id = d.id and product_id = k::bigint;
+      if v_sent is null then
+        raise exception 'BAD_REQUEST: An item that is not on delivery note % was counted', v_bill;
+      end if;
+      if (v_lines->>k)::int > v_sent then
+        raise exception 'BAD_REQUEST: Counted % but only % were sent. Please count again.', v_lines->>k, v_sent;
+      end if;
+    end loop;
+    v_diff := exists (select 1 from nm.movement_items di where di.movement_id = d.id
+                       and di.qty <> coalesce((v_lines->>di.product_id::text)::int, 0));
+    if v_lines <> '{}'::jsonb then
+      v_short := nm.lock_and_check(4, coalesce(d.destination_location_id, 3), v_lines);
+      if jsonb_array_length(v_short) > 0 then
+        raise exception 'CONFLICT: In-transit stock does not match delivery note %. Ask the Admin.', v_bill;
+      end if;
+    end if;
+    insert into nm.movements (request_id, type, from_location_id, to_location_id, user_id, staff_name, note,
+                              saved_at, posted_at, status, was_offline, dispatch_id, received_by_name)
+    values (v_rid, 'RECEIPT', 4, coalesce(d.destination_location_id, 3), s.user_id, s.full_name, v_note, v_saved, now(), 'POSTED', v_off, d.id, v_recv)
+    returning id into v_mid;
+    insert into nm.movement_items (movement_id, product_id, qty)
+    select v_mid, k2::bigint, (v_lines->>k2)::int from jsonb_object_keys(v_lines) k2;
+    if v_lines <> '{}'::jsonb then
+      perform nm.apply_lines(4, coalesce(d.destination_location_id, 3), v_lines);
+    end if;
+    update nm.movements set dispatch_state = case when v_diff then 'DIFFERENCE' else 'RECEIVED' end where id = d.id;
+    return jsonb_build_object('duplicate', false, 'status', 'POSTED', 'difference', v_diff,
+                              'movement', nm.movement_json(v_mid));
+  end if;
+
+  -- ------------------------------------------------ all other movements
+  v_lines := nm.parse_lines(p->'items');
+  if v_type = 'DISPATCH' and exists (select 1 from nm.movements where bill_no = v_bill) then
+    raise exception 'CONFLICT: Delivery note number % is already used', v_bill;
+  end if;
+  v_short := nm.lock_and_check(v_from, v_to, v_lines);
+  if jsonb_array_length(v_short) > 0 and not v_off then
+    return jsonb_build_object('duplicate', false, 'status', 'REJECTED', 'shortages', v_short);
+  end if;
+
+  insert into nm.movements (request_id, type, from_location_id, to_location_id, user_id, staff_name,
+                            note, saved_at, posted_at, status, was_offline, review_reason, bill_no, dispatch_state,
+                            destination_location_id, driver_name, vehicle_no, preset_name)
+  values (v_rid, v_type, v_from, v_to, s.user_id, s.full_name, v_note, v_saved,
+          case when jsonb_array_length(v_short) = 0 then now() end,
+          case when jsonb_array_length(v_short) = 0 then 'POSTED' else 'REVIEW' end,
+          v_off,
+          case when jsonb_array_length(v_short) > 0 then
+            (select string_agg(format('%s: needed %s, only %s available when synced',
+                     x->>'name_en', x->>'requested', x->>'available'), '; ')
+               from jsonb_array_elements(v_short) x) end,
+          case when v_type = 'DISPATCH' then v_bill end,
+          case when v_type = 'DISPATCH' then 'IN_TRANSIT' end,
+          case when v_type = 'DISPATCH' then v_dest end,
+          case when v_type = 'DISPATCH' then nullif(v_drv, '') end,
+          case when v_type = 'DISPATCH' then nullif(v_veh, '') end,
+          case when v_type = 'DISPATCH' then nullif(v_pre, '') end)
+  returning id into v_mid;
+
+  insert into nm.movement_items (movement_id, product_id, qty)
+  select v_mid, k3::bigint, (v_lines->>k3)::int from jsonb_object_keys(v_lines) k3;
+
+  if jsonb_array_length(v_short) = 0 then
+    perform nm.apply_lines(v_from, v_to, v_lines);
+    return jsonb_build_object('duplicate', false, 'status', 'POSTED', 'movement', nm.movement_json(v_mid));
+  end if;
+  return jsonb_build_object('duplicate', false, 'status', 'REVIEW', 'shortages', v_short,
+                            'movement', nm.movement_json(v_mid));
+end $$;
+
+-- ---------------------------------------------------------------- branches (Admin / Storekeeper)
+-- p: {id?, name_en, name_si, active?}
+create or replace function public.save_branch(p jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare s nm.staff := nm.need_role(array['ADMIN','STOREKEEPER']);
+        v_en text := left(trim(coalesce(p->>'name_en', '')), 60);
+        v_si text := left(trim(coalesce(p->>'name_si', '')), 60);
+        v_id int := nullif(p->>'id', '')::int;
+begin
+  if v_en = '' or v_si = '' then raise exception 'BAD_REQUEST: English and Sinhala branch names are required'; end if;
+  perform pg_advisory_xact_lock(626262);
+  if exists (select 1 from nm.locations where lower(name_en) = lower(v_en) and id is distinct from v_id) then
+    raise exception 'CONFLICT: A place called % already exists', v_en;
+  end if;
+  if v_id is null then
+    select greatest(coalesce(max(id), 0), 9) + 1 into v_id from nm.locations;
+    insert into nm.locations (id, code, name_en, name_si, sort_order, kind, active, created_by_name)
+    values (v_id, 'BR' || v_id, v_en, v_si, v_id, 'BRANCH', true, s.full_name);
+  else
+    update nm.locations set name_en = v_en, name_si = v_si, active = coalesce((p->>'active')::boolean, active)
+     where id = v_id and kind = 'BRANCH';
+    if not found then raise exception 'NOT_FOUND: Branch not found'; end if;
+  end if;
+  return public.app_bootstrap('{}'::jsonb);
+end $$;
+
+-- ---------------------------------------------------------------- presets: saved item lists (Admin / Storekeeper)
+-- p: {id?, name, product_ids: [..], active?}
+create or replace function public.save_preset(p jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare s nm.staff := nm.need_role(array['ADMIN','STOREKEEPER']);
+        v_name text := left(trim(coalesce(p->>'name', '')), 80);
+        v_id bigint := nullif(p->>'id', '')::bigint;
+        e jsonb; n int := 0;
+begin
+  if v_name = '' then raise exception 'BAD_REQUEST: Give the preset a name'; end if;
+  if jsonb_typeof(p->'product_ids') is distinct from 'array' or jsonb_array_length(p->'product_ids') = 0 then
+    raise exception 'BAD_REQUEST: Choose at least one item';
+  end if;
+  if exists (select 1 from nm.presets where lower(name) = lower(v_name) and id is distinct from v_id) then
+    raise exception 'CONFLICT: A preset called % already exists', v_name;
+  end if;
+  if v_id is null then
+    insert into nm.presets (name, created_by_name) values (v_name, s.full_name) returning id into v_id;
+  else
+    update nm.presets set name = v_name, active = coalesce((p->>'active')::boolean, active) where id = v_id;
+    if not found then raise exception 'NOT_FOUND: Preset not found'; end if;
+    delete from nm.preset_items where preset_id = v_id;
+  end if;
+  for e in select * from jsonb_array_elements(p->'product_ids') loop
+    if not exists (select 1 from nm.products where id = (e #>> '{}')::bigint) then
+      raise exception 'NOT_FOUND: Unknown item %', e #>> '{}';
+    end if;
+    n := n + 1;
+    insert into nm.preset_items (preset_id, product_id, sort) values (v_id, (e #>> '{}')::bigint, n)
+    on conflict do nothing;
+  end loop;
+  return public.app_bootstrap('{}'::jsonb);
+end $$;
+
+-- ---------------------------------------------------------------- Admin bills dashboard
+-- p: {from, to (Sri Lanka dates), destination?: 'SHOP' | branch code, state?: IN_TRANSIT|RECEIVED|DIFFERENCE|CLOSED|REVIEW}
+create or replace function public.list_bills(p jsonb default '{}'::jsonb) returns jsonb
+language plpgsql stable security definer set search_path = nm, public as $$
+declare s nm.staff := nm.need_role(array['ADMIN']);
+        d_from date := coalesce(nullif(p->>'from', '')::date, nm.today_lk() - 6);
+        d_to   date := coalesce(nullif(p->>'to', '')::date, nm.today_lk());
+        v_dest text := upper(coalesce(p->>'destination', ''));
+        v_state text := upper(coalesce(p->>'state', ''));
+begin
+  return jsonb_build_object('from', d_from, 'to', d_to, 'bills', coalesce((
+    select jsonb_agg(nm.movement_json(x.id) order by x.saved_at desc, x.id desc)
+    from (select m.id, m.saved_at from nm.movements m
+           left join nm.locations ld on ld.id = m.destination_location_id
+          where m.type = 'DISPATCH'
+            and m.saved_at >= (d_from::timestamp) at time zone 'Asia/Colombo'
+            and m.saved_at <  ((d_to + 1)::timestamp) at time zone 'Asia/Colombo'
+            and (v_dest = '' or coalesce(ld.code, 'SHOP') = v_dest)
+            and (v_state = '' or (v_state = 'REVIEW' and m.status = 'REVIEW')
+                 or (v_state <> 'REVIEW' and m.dispatch_state = v_state and m.status <> 'REVIEW'))
+          order by m.saved_at desc limit 500) x), '[]'::jsonb));
+end $$;
+
+do $$
+declare f text;
+begin
+  foreach f in array array['save_branch(jsonb)', 'save_preset(jsonb)', 'list_bills(jsonb)', 'post_movement(jsonb)',
+                           'app_bootstrap(jsonb)'] loop
+    execute format('revoke all on function public.%s from public', f);
+    execute format('revoke all on function public.%s from anon', f);
+    execute format('grant execute on function public.%s to authenticated', f);
+  end loop;
+end $$;
+revoke all on all functions in schema nm from public;
+
+select 'New Monis database is ready' as result;
