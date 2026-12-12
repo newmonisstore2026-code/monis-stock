@@ -79,7 +79,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
-const APP_VERSION = "2.9.0";
+const APP_VERSION = "2.10.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -661,6 +661,21 @@ function viewMove(type) {
   };
 }
 
+// next free NM barcode, e.g. NM1009
+function nextCode() {
+  const all = (S.boot && S.boot.products) || [];
+  const n = all.map((p) => (/^NM(\d+)$/.exec(p.barcode) || [])[1]).filter(Boolean).map(Number);
+  return "NM" + (n.length ? Math.max(...n) + 1 : 1001);
+}
+function printOneLabel(el) {
+  let pa = document.getElementById("printArea"); if (!pa) { pa = document.createElement("div"); pa.id = "printArea"; document.body.appendChild(pa); }
+  pa.innerHTML = `<div class="label-sheet">${el.innerHTML}</div>`;
+  document.body.classList.add("print-note");
+  const done = () => document.body.classList.remove("print-note");
+  window.addEventListener("afterprint", done, { once: true }); setTimeout(done, 60000);
+  try { window.print(); } catch (_) { done(); }
+}
+
 // ================================================================ add a new item (Storekeeper / Admin)
 function viewAddItem() {
   const pre = S.prefillBarcode || ""; S.prefillBarcode = "";
@@ -675,14 +690,52 @@ function viewAddItem() {
       <div class="row"><input name="barcode" id="nbc" value="${esc(pre)}" autocomplete="off" autocapitalize="characters" placeholder="Scan the pack, or leave blank">
         <button type="button" class="secondary" id="nscan" style="flex:0 0 auto">📷</button></div>
       <div id="cam"></div>
-      <p class="small muted">Leave the barcode blank and the app makes one (NM…). You can then print its label.<br>බාර්කෝඩ් එක හිස්ව තැබුවොත් ඇප් එක අලුත් එකක් සාදයි.</p>
+      <p class="small muted">No barcode on the pack? Leave it blank and the app makes one for you (next: <b>${esc(nextCode())}</b>) – then print its label.<br>බාර්කෝඩ් එක හිස්ව තැබුවොත් ඇප් එක අලුත් එකක් සාදයි.</p>
       <div id="niConfirm"></div>
       <button class="block" id="niSave">Add item / එක් කරන්න</button>
     </form></div>
     <div id="niDone"></div>
     <div class="card" id="niList"></div>`;
-  const drawList = () => { document.getElementById("niList").innerHTML = `<b>Items already in the list / දැනට ඇති භාණ්ඩ</b>
-      ${products().map((p) => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)"><span>${pname(p)}</span><span class="small muted">${esc(p.barcode)}</span></div>`).join("")}`; };
+  const isAdmin = me().role === "ADMIN";
+  const drawList = () => {
+    const box = document.getElementById("niList");
+    box.innerHTML = `<b>Items already in the list / දැනට ඇති භාණ්ඩ</b>
+      ${isAdmin ? `<div class="small muted">Tap ✏ to change an item's name or barcode. / නම හෝ බාර්කෝඩ් වෙනස් කිරීමට ✏ ඔබන්න.</div>` : ""}
+      ${products().map((p) => `<div data-item="${p.id}" style="padding:6px 0;border-bottom:1px solid var(--line)">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span style="flex:1">${pname(p)}</span><span class="small muted">${esc(p.barcode)}</span>
+        ${isAdmin ? `<button class="secondary" data-edit="${p.id}" style="flex:0 0 auto;min-height:40px;padding:4px 12px">✏ Edit</button>` : ""}</div></div>`).join("")}`;
+    box.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => editItem(+b.dataset.edit)));
+  };
+  const editItem = (id) => {
+    const p = productById(id); const row = document.querySelector(`[data-item="${id}"]`);
+    document.querySelectorAll(".itemEdit").forEach((x) => x.remove());
+    row.insertAdjacentHTML("beforeend", `<form class="itemEdit card" style="margin-top:6px">
+      <label>Sinhala name / සිංහල නම</label><input name="name_si" value="${esc(p.name_si)}" required maxlength="60">
+      <label>English name / ඉංග්‍රීසි නම</label><input name="name_en" value="${esc(p.name_en)}" required maxlength="60">
+      <label>Barcode / බාර්කෝඩ්</label>
+      <div class="row"><input name="barcode" value="${esc(p.barcode)}" required autocomplete="off" autocapitalize="characters">
+        <button type="button" class="secondary" data-cam style="flex:0 0 auto">📷</button></div>
+      <button type="button" class="secondary block" data-newcode>🔄 Make a new barcode / අලුත් බාර්කෝඩ් එකක්</button>
+      <div class="label-sheet" data-prev style="margin:8px 0"></div>
+      <p class="small muted">If you change the barcode, print a new label and replace the old one. / බාර්කෝඩ් වෙනස් කළොත් අලුත් ලේබලය අලවන්න.</p>
+      <div class="row"><button>Save / සුරකින්න</button><button type="button" class="secondary" data-print>🖨 Label</button><button type="button" class="secondary" data-cancel>Cancel</button></div></form>`);
+    const f = row.querySelector(".itemEdit");
+    const prev = () => { const bc = f.barcode.value.trim(); f.querySelector("[data-prev]").innerHTML = bc ? `<div class="label"><div><b>${esc(f.name_si.value)}</b> · ${esc(f.name_en.value)}</div>${code128svg(bc)}<div class="small">${esc(bc)}</div></div>` : ""; };
+    prev(); f.oninput = prev;
+    f.querySelector("[data-newcode]").onclick = () => { f.barcode.value = nextCode(); prev(); };
+    f.querySelector("[data-cam]").onclick = () => startCamera((code) => { f.barcode.value = code; prev(); });
+    f.querySelector("[data-cancel]").onclick = () => f.remove();
+    f.querySelector("[data-print]").onclick = () => printOneLabel(f.querySelector("[data-prev]"));
+    f.onsubmit = async (ev) => {
+      ev.preventDefault();
+      const body = { id, name_si: f.name_si.value.trim(), name_en: f.name_en.value.trim(), barcode: f.barcode.value.trim(), active: true };
+      const dup = products().find((x) => x.id !== id && x.barcode === body.barcode);
+      if (dup) { toast(`Barcode ${body.barcode} is already used by ${dup.name_en}`, "bad", 6000); return; }
+      if (!navigator.onLine) { toast("Editing needs internet. / අන්තර්ජාලය අවශ්‍යයි.", "bad"); return; }
+      try { setBoot(await rpc("admin_save_product", body)); toast(`${body.name_en} saved ✓`, "ok"); drawList(); }
+      catch (e) { toast(e.message, "bad", 7000); }
+    };
+  };
   drawList();
   const f = document.getElementById("ni");
   document.getElementById("nscan").onclick = () => startCamera((code) => { document.getElementById("nbc").value = code; toast("Barcode " + code, "ok", 1500); });
