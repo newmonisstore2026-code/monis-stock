@@ -79,7 +79,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
-const APP_VERSION = "2.8.0";
+const APP_VERSION = "2.9.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -179,7 +179,16 @@ function effect(entry) {
 }
 const branches = (all) => ((S.boot && S.boot.branches) || []).filter((b) => all || b.active);
 function syncLocs() { branches(true).forEach((b) => (LOC[b.code] = [b.name_en, b.name_si])); }
-function setBoot(b) { b.fetched_at = Date.now(); S.boot = b; LS.set("boot", b); syncLocs(); }
+function setBoot(b) {
+  b.fetched_at = Date.now(); S.boot = b; LS.set("boot", b); syncLocs();
+  // after the Admin's master reset, entries kept on this phone from before it are removed
+  if (b.reset_at && LS.get("reset_at", null) !== b.reset_at) {
+    const cut = Date.parse(b.reset_at);
+    const before = S.queue.length; S.queue = S.queue.filter((e) => Date.parse(e.saved_at) > cut);
+    if (S.queue.length !== before) { saveQueue(); toast("The Admin reset the stock – old entries on this phone were cleared", "info", 7000); }
+    LS.set("reset_at", b.reset_at);
+  }
+}
 const titleOf = (e) => (e.type === "DISPATCH" && billKind(e.bill_no) === "RT" ? ["Return to Main Shop (bill)", "ප්‍රධාන සාප්පුවට ආපසු (බිල්පත)"]
   : e.type === "DISPATCH" && billKind(e.bill_no) === "TR" ? ["Branch to branch (bill)", "ශාඛාවෙන් ශාඛාවට (බිල්පත)"]
   : e.type === "DISPATCH" && e.destination && e.destination !== "SHOP" ? MOVES.BRANCH.title : MOVES[e.type].title);
@@ -1277,12 +1286,40 @@ function transitSection(r) {
       <button class="secondary" style="min-height:40px;padding:4px 10px" data-print="${m.id}">🖨 Note</button></div>`).join("")}</div>`;
 }
 function viewAdmin(tab) {
-  const tabs = [["bills", "Bills"], ["report", "Report"], ["staff", "Staff"], ["products", "Products"]];
+  const tabs = [["bills", "Bills"], ["report", "Report"], ["staff", "Staff"], ["products", "Products"], ["reset", "Reset"]];
   $app.innerHTML = `<div class="noprint"><a href="#home"><button class="secondary">← Back</button></a>
     <div class="tabs">${tabs.map(([k, t]) => `<a href="#admin-${k}"><button class="${k === tab ? "on" : ""}">${t}</button></a>`).join("")}</div></div>
     <div id="pane"></div>`;
   if (!navigator.onLine) { document.getElementById("pane").innerHTML = `<p class="err">Admin screens need internet. / අන්තර්ජාලය අවශ්‍යයි.</p>`; return; }
-  ({ bills: adminBills, report: adminReport, staff: adminStaff, products: adminProducts }[tab] || adminReport)();
+  ({ bills: adminBills, report: adminReport, staff: adminStaff, products: adminProducts, reset: adminReset }[tab] || adminReport)();
+}
+function adminReset() {
+  const pane = document.getElementById("pane");
+  pane.innerHTML = `<h1>Master reset<span class="si">සම්පූර්ණ නැවත සැකසීම</span></h1>
+    <div class="card" style="border-left:6px solid var(--bad)">
+      <p><b>Use this only to clear trial data.</b> / අත්හදා බැලීමේ දත්ත මකන්න පමණක් භාවිත කරන්න.</p>
+      <p><b>Clears / මකයි:</b> every stock entry, bill, delivery note, return and balance in every place – stock starts from zero.<br>
+         <b>Keeps / තබා ගනී:</b> items &amp; barcodes, places (Main Shop, branches…), staff sign-ins, presets and rack sizes.</p>
+      <p class="small">Entries still waiting on any phone from before the reset will not be counted. This cannot be undone.<br>
+         මෙය ආපසු හැරවිය නොහැක.</p>
+      <label>Type <b>RESET</b> to confirm / තහවුරු කිරීමට RESET ලියන්න</label>
+      <input id="rsTxt" autocomplete="off" autocapitalize="characters">
+      <button class="danger block" id="rsBtn" disabled>Master reset now / දැන් නැවත සකසන්න</button></div>
+    ${S.boot && S.boot.reset_at ? `<p class="small muted">Last reset: ${esc(lkTime(S.boot.reset_at))} (Sri Lanka)</p>` : ""}`;
+  const t = document.getElementById("rsTxt"), b = document.getElementById("rsBtn");
+  t.oninput = () => (b.disabled = t.value.trim() !== "RESET");
+  b.onclick = async () => {
+    b.disabled = true; b.textContent = "Resetting…";
+    try {
+      const r = await rpc("admin_master_reset", { confirm: "RESET" });
+      const info = r.reset; delete r.reset; setBoot(r);
+      S.queue = []; saveQueue(); LS.set("reset_at", r.reset_at);
+      pane.innerHTML = `<div class="card found"><h2 style="margin-top:0">Reset done ✓ / නැවත සැකසුවා</h2>
+        <p>${info.movements_removed} entries and ${info.pieces_removed} pieces of stock were cleared. Everything starts from zero.</p>
+        <a href="#home"><button class="block">Go to home / මුල් පිටුවට</button></a></div>`;
+      toast("Master reset done", "ok", 5000);
+    } catch (e) { toast(e.message, "bad", 7000); b.disabled = false; b.textContent = "Master reset now / දැන් නැවත සකසන්න"; }
+  };
 }
 function mvRow(m) {
   return `<tr><td class="small" style="white-space:nowrap">${esc(m.saved_at_lk.slice(0, 10))}<br>${esc(m.saved_at_lk.slice(11))}
