@@ -79,7 +79,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
-const APP_VERSION = "2.10.0";
+const APP_VERSION = "2.11.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -1177,16 +1177,16 @@ function viewReceive() {
   wireScanner(onCode);
 }
 
-// ================================================================ A4 barcode label sheets (2.5in x 1in, 2 columns, 1 cm gap)
-const LABELS_PER_PAGE = 18; // 2 columns x 9 rows
+// ================================================================ A4 barcode label sheets (3in x 1.4in, 2 columns, 1 cm gap)
+const LABELS_PER_PAGE = 14; // 2 columns x 7 rows
 function viewLabels() {
   const list = products();
   const saved = LS.get("labelCopies", {});
   const copies = {}; list.forEach((p) => (copies[p.id] = Math.max(0, parseInt(saved[p.id], 10) || 0)));
   $app.innerHTML = `<div class="noprint"><a href="#home"><button class="secondary">← Back / ආපසු</button></a>
     <h1>${bi(["Barcode labels (A4)", "බාර්කෝඩ් ලේබල (A4)"])}</h1>
-    <p class="small muted">Label 2.5 in × 1 in · 2 columns, 1 cm gap · ${LABELS_PER_PAGE} labels per A4 page. Print, or choose "Save as PDF" in the print screen.<br>
-      ලේබලය අඟල් 2.5 × 1 · තීරු 2යි, පරතරය සෙ.මී. 1 · A4 පිටුවකට ලේබල ${LABELS_PER_PAGE}.</p>
+    <p class="small muted">Label 3 in × 1.4 in · 2 columns, 1 cm gap · ${LABELS_PER_PAGE} labels per A4 page. Print, or choose "Save as PDF" in the print screen.<br>
+      ලේබලය අඟල් 3 × 1.4 · තීරු 2යි, පරතරය සෙ.මී. 1 · A4 පිටුවකට ලේබල ${LABELS_PER_PAGE}.</p>
     <div class="card"><div class="row" style="flex-wrap:wrap">
       <button class="secondary" id="lbAll1">All items × 1 / සියල්ල</button>
       <button class="secondary" id="lbAllPage">All items – full page</button>

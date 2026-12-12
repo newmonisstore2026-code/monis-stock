@@ -53,9 +53,9 @@ async def ui_tests(wel):
 
         actx, ap = await phone("owner")
         home = await ap.inner_text("#app")
-        check("Admin home has every job + version 2.10.0",
+        check("Admin home has every job + version 2.11.0",
               all(x in home for x in ("Production intake", "Send to Mini Store", "Send to Branch (bill)", "Send directly to Main Shop",
-                                      "Collect for Main Shop", "Receive delivery", "Bills dashboard", "Staff sign-ins", "App version 2.10.0")))
+                                      "Collect for Main Shop", "Receive delivery", "Bills dashboard", "Staff sign-ins", "App version 2.11.0")))
         # Admin creates a staff sign-in
         await ap.goto(BASE + "#admin-staff"); await ap.wait_for_selector("#ns")
         await ap.fill("#ns input[name=n]", "Kamal Perera"); await ap.fill("#ns input[name=u]", "kamal")

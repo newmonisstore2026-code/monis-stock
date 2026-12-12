@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Update 4 test: A4 barcode label sheets (2.5in x 1in labels, 2 columns, 1 cm gap), printed to a real PDF."""
+"""Update 4 test: A4 barcode label sheets (3in x 1.4in labels, 2 columns, 1 cm gap, 14 per page), printed to a real PDF."""
 import asyncio, os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -44,9 +44,9 @@ async def main():
         check("All items × 1 → 3 labels on 1 page", await sp.locator(".lbl").count() == 3 and await sp.locator(".a4").count() == 1)
         await sp.click('[data-page="1"]')
         n, pages = await sp.locator(".lbl").count(), await sp.locator(".a4").count()
-        check("One item, full page → 18 Boruwa labels", n == 18 and pages == 1, (n, pages))
+        check("One item, full page → 14 Boruwa labels", n == 14 and pages == 1, (n, pages))
         await sp.click('[data-plus="2"]'); await sp.click('[data-plus="2"]')
-        check("Mixing items: 18 + 2 Rusk → 20 labels on 2 pages", await sp.locator(".lbl").count() == 20 and await sp.locator(".a4").count() == 2)
+        check("Mixing items: 14 + 2 Rusk → 16 labels on 2 pages", await sp.locator(".lbl").count() == 16 and await sp.locator(".a4").count() == 2)
         await sp.screenshot(path=f"{HERE}/screens/12_labels_screen.png", full_page=True)
         await sp.click("#lbPrint")
         check("Print / Save as PDF opened", await sp.evaluate("window.__printed") == 1)
@@ -56,9 +56,11 @@ async def main():
         await sp.emulate_media(media="print")
         box = await sp.evaluate("""() => { const l=[...document.querySelectorAll('.lbl')].slice(0,3).map(e=>e.getBoundingClientRect());
             return {w:l[0].width,h:l[0].height,gap:l[1].left-l[0].right,row:l[2].top-l[0].bottom}; }""")
-        check("Label is 2.5 in × 1 in (63.5 × 25.4 mm)", abs(box["w"] / MM - 63.5) < 0.3 and abs(box["h"] / MM - 25.4) < 0.3,
+        check("Label is 3 in × 1.4 in (76.2 × 35.6 mm)", abs(box["w"] / MM - 76.2) < 0.3 and abs(box["h"] / MM - 35.56) < 0.3,
               f'{box["w"]/MM:.1f} × {box["h"]/MM:.1f} mm')
         check("Gap between the 2 columns is 1 cm", abs(box["gap"] / MM - 10) < 0.3, f'{box["gap"]/MM:.1f} mm')
+        last = await sp.evaluate("() => { const a=document.querySelector('.a4'); const l=[...a.querySelectorAll('.lbl')].pop(); return l.getBoundingClientRect().bottom - a.getBoundingClientRect().top; }")
+        check("7 rows fit inside the A4 page (297 mm)", last / MM < 297, f'{last/MM:.1f} mm')
         pdf = f"{HERE}/screens/barcode_labels_sample.pdf"
         await sp.pdf(path=pdf, prefer_css_page_size=True, print_background=True)
         raw = open(pdf, "rb").read()

@@ -5,6 +5,7 @@ Database: Supabase project `new-monis` (hmlrniqcccrjemltrkgy). All times Asia/Co
 
 | Version | Date (LK) | What changed | Database script |
 |---|---|---|---|
+| v2.11.0 | 2026-12-12 | Barcode label sheets: 3 in × 1.4 in labels, 2 columns, 1 cm gap, 14 per A4 (bigger barcode and names) | none |
 | v2.10.0 | 2026-12-12 | Add new item: Admin taps ✏ Edit on any item to change Sinhala / English name and barcode (scan, type or "Make a new barcode" = next NM code), see the label and print it; screen shows the next automatic barcode for items without one | none |
 | v2.9.0 | 2026-12-12 | Admin → Reset tab: master reset for trial data (type RESET). Clears every stock entry, bill and balance; keeps items, places, staff, presets, rack sizes; each reset logged; entries saved on phones before the reset are not counted and are cleared from phones | update_10_master_reset.sql |
 | v2.8.0 | 2026-12-12 | Staff linked to a place (Admin → Staff → "Works at"); branch Manager makes Welipenna ↔ Panadura transfer bills (TR…) and returns to the Main Shop (RT…) with a reason per item (Unsold / Expired / Damaged); receiving place scans to confirm and only staff of that place can confirm; Expired / Damaged returns go to "Returns" until the Admin writes them off (Bills dashboard); home warns about production batches expiring within 2 days | update_9_transfers_returns.sql |
