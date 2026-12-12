@@ -35,7 +35,11 @@ const LOC = {
   SHOP: ["Main Shop", "ප්‍රධාන සාප්පුව"],
   TRANSIT: ["In transit to Shop", "සාප්පුවට යමින්"],
   LOSS: ["Written off", "අලාභ ලෙස සටහන් කළ"],
+  RETURNS: ["Returns (expired / damaged)", "ආපසු (කල් ඉකුත් / හානි)"],
 };
+const REASON = { UNSOLD: ["Unsold", "නොවිකුණුණු"], EXPIRED: ["Expired", "කල් ඉකුත්"], DAMAGED: ["Damaged", "හානි වූ"] };
+const isBranch = (code) => branches(true).some((b) => b.code === code);
+const billKind = (bill) => String(bill || "").slice(0, 2);
 const MOVES = {
   PRODUCTION: { title: ["Production intake", "නිෂ්පාදන ඇතුළත් කිරීම"], from: "BAKERY", to: "PRODUCTION",
                 qty: ["Finished pieces received", "ලැබුණු නිමි කෑලි ගණන"], roles: ["STOREKEEPER", "ADMIN"] },
@@ -75,7 +79,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
-const APP_VERSION = "2.7.0";
+const APP_VERSION = "2.8.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -176,7 +180,9 @@ function effect(entry) {
 const branches = (all) => ((S.boot && S.boot.branches) || []).filter((b) => all || b.active);
 function syncLocs() { branches(true).forEach((b) => (LOC[b.code] = [b.name_en, b.name_si])); }
 function setBoot(b) { b.fetched_at = Date.now(); S.boot = b; LS.set("boot", b); syncLocs(); }
-const titleOf = (e) => (e.type === "DISPATCH" && e.destination && e.destination !== "SHOP" ? MOVES.BRANCH.title : MOVES[e.type].title);
+const titleOf = (e) => (e.type === "DISPATCH" && billKind(e.bill_no) === "RT" ? ["Return to Main Shop (bill)", "ප්‍රධාන සාප්පුවට ආපසු (බිල්පත)"]
+  : e.type === "DISPATCH" && billKind(e.bill_no) === "TR" ? ["Branch to branch (bill)", "ශාඛාවෙන් ශාඛාවට (බිල්පත)"]
+  : e.type === "DISPATCH" && e.destination && e.destination !== "SHOP" ? MOVES.BRANCH.title : MOVES[e.type].title);
 // Balances = last server balances + entries on this phone that have not synced yet.
 function projectedBalances() {
   const b = JSON.parse(JSON.stringify((S.boot && S.boot.balances) || {}));
@@ -209,6 +215,7 @@ async function syncEntry(e) {
       offline: !!e.offline, bill_no: e.bill_no, received_by: e.received_by,
       destination: e.type === "DISPATCH" ? e.destination || "SHOP" : undefined, source: e.type === "DISPATCH" ? e.source || "PRODUCTION" : undefined, driver: e.driver, vehicle: e.vehicle, preset_name: e.preset_name,
       items: e.items.map((i) => ({ product_id: i.product_id, qty: i.qty })),
+      reasons: e.type === "DISPATCH" && e.items.some((i) => i.reason) ? e.items.map((i) => ({ product_id: i.product_id, reason: i.reason })) : undefined,
       batches: (e.type === "TRANSFER" || e.type === "PRODUCTION") && e.items.some((i) => i.batch_no)
         ? e.items.map((i) => ({ product_id: i.product_id, batch_no: i.batch_no, mfd: i.mfd, exp: i.exp, rack_size: i.rack_size })) : undefined });
   } catch (err) {
@@ -382,7 +389,8 @@ function viewPending() {
 
 // ================================================================ home
 function balancesTable() {
-  const b = projectedBalances(); const locs = ["PRODUCTION", "MINI", "SHOP", ...branches(false).map((x) => x.code), "TRANSIT"];
+  const b = projectedBalances(); const locs = ["PRODUCTION", "MINI", "SHOP", ...branches(false).map((x) => x.code), "TRANSIT",
+    ...(me().role === "ADMIN" && Object.values(b).some((x) => x.RETURNS > 0) ? ["RETURNS"] : [])];
   return `<div class="scroll"><table>
     <tr><th>Product / භාණ්ඩය</th>${locs.map((l) => `<th class="n">${esc(LOC[l][0])}<span class="si">${esc(LOC[l][1])}</span></th>`).join("")}</tr>
     ${products().map((p) => `<tr><td>${pname(p)}<div class="small muted">${esc(p.barcode)}</div></td>
@@ -390,13 +398,23 @@ function balancesTable() {
   </table></div>
   <p class="small muted">Server balances as of ${S.boot.fetched_at ? esc(lkTime(S.boot.fetched_at)) : "—"} (Sri Lanka time)${pendingCount() ? ", plus entries pending on this phone" : ""}.</p>`;
 }
+function expiringCard() {
+  const soon = lkTime(Date.now() + 2 * 864e5).slice(0, 10), today = todayLk();
+  const list = ((S.boot && S.boot.prod_batches) || []).filter((b) => b.exp <= soon);
+  if (!list.length) return "";
+  return `<div class="card" style="border-left:6px solid var(--bad)"><b>⚠ Batches expiring soon / ඉක්මනින් කල් ඉකුත් වන කාණ්ඩ</b>
+    ${list.slice(0, 12).map((b) => { const p = productById(b.product_id) || {}; return `<div class="small" style="padding:3px 0">${esc(p.name_si || "")} / ${esc(p.name_en || "")} · batch <b>${esc(b.batch_no)}</b> · EXP <b class="${b.exp < today ? "err" : ""}">${esc(b.exp)}</b>${b.exp < today ? " (expired / ඉකුත්)" : ""}</div>`; }).join("")}
+    <p class="small muted">From production batches of the last 45 days.</p></div>`;
+}
 function viewHome() {
   const u = me(); const actions = [];
   if (u.role === "STOREKEEPER") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#move-TRANSFER", MOVES.TRANSFER.title],
                                              ["#move-DISPATCH", MOVES.DISPATCH.title], ["#branchbill", MOVES.BRANCH.title],
                                              ["#branches", ["Branches & presets", "ශාඛා සහ ලැයිස්තු"]], ["#additem", ["Add new item", "අලුත් භාණ්ඩයක් එක් කරන්න"]], ["#labels", ["Barcode labels (A4)", "බාර්කෝඩ් ලේබල (A4)"]]);
   if (u.role === "MANAGER") actions.push(["#move-COLLECTION", MOVES.COLLECTION.title], ["#move-DISPATCH", MOVES.DISPATCH.title],
-                                         ["#branchbill", ["Send from Main Shop to Branch (bill)", "ප්‍රධාන සාප්පුවෙන් ශාඛාවට යැවීම (බිල්පත)"]], ["#receive", MOVES.RECEIPT.title]);
+                                         ["#branchbill", u.location && isBranch(u.location)
+                                           ? [`Send / return from ${LOC[u.location][0]} (bill)`, `${LOC[u.location][1]} සිට යැවීම / ආපසු (බිල්පත)`]
+                                           : ["Send from Main Shop to Branch (bill)", "ප්‍රධාන සාප්පුවෙන් ශාඛාවට යැවීම (බිල්පත)"]], ["#receive", MOVES.RECEIPT.title]);
   if (u.role === "CASHIER") actions.push(["#receive", MOVES.RECEIPT.title]);
   if (u.role === "ADMIN") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#move-TRANSFER", MOVES.TRANSFER.title],
                                        ["#branchbill", MOVES.BRANCH.title], ["#move-DISPATCH", MOVES.DISPATCH.title], ["#move-COLLECTION", MOVES.COLLECTION.title],
@@ -407,6 +425,7 @@ function viewHome() {
     const att = attentionCount() + (u.role === "ADMIN" ? (S.boot.review_count || 0) : 0);
     $app.innerHTML = `
       <h1>Hello, ${esc(u.full_name)}<span class="si">${esc(ROLE[u.role][1])}</span></h1>
+      ${expiringCard()}
       ${actions.map(([h, t]) => `<a href="${h}"><button class="bigbtn">${bi(t)}</button></a>`).join("")}
       <div class="card"><div class="row"><h2 style="margin:0">Stock balances<span class="si">තොග ශේෂ</span></h2>
         <button class="secondary" id="refresh" style="flex:0 0 auto">↻</button></div>${balancesTable()}</div>
@@ -792,7 +811,7 @@ function printDeliveryNote(n) {
   const total = n.items.reduce((a, i) => a + i.qty, 0);
   let el = document.getElementById("printArea"); if (!el) { el = document.createElement("div"); el.id = "printArea"; document.body.appendChild(el); }
   if (n.type === "TRANSFER") return printMiniBill(n, total, el);
-  if (n.dest && n.dest !== "SHOP") return printBranchBill(n, total, el);
+  if ((n.dest && n.dest !== "SHOP") || ["RT", "TR"].includes(billKind(n.bill_no))) return printBranchBill(n, total, el);
   el.innerHTML = `<div class="dn">
     <div class="dn-head"><div><b class="dn-co">New Monis Bakery &amp; Restaurant (Pvt) Ltd</b><br>
       <span class="dn-title">DELIVERY NOTE / බෙදාහැරීමේ පත්‍රිකාව</span><br>Production Store → Main Shop (direct)<br>නිෂ්පාදන ගබඩාව → ප්‍රධාන සාප්පුව</div>
@@ -842,19 +861,19 @@ function printBranchBill(n, total, el) {
   const to = LOC[n.dest] || [n.dest, ""], from = LOC[n.src || "PRODUCTION"] || LOC.PRODUCTION;
   el.innerHTML = `<div class="dn">
     <div class="dn-head"><div><b class="dn-co">New Monis Bakery &amp; Restaurant (Pvt) Ltd</b><br>
-      <span class="dn-title">BRANCH DELIVERY BILL<br>ශාඛා බෙදාහැරීමේ බිල්පත</span><br>${esc(from[0])} → <b>${esc(to[0])}</b><br>${esc(from[1])} → ${esc(to[1])}</div>
+      <span class="dn-title">${billKind(n.bill_no) === "RT" ? "RETURN BILL<br>ආපසු යැවීමේ බිල්පත" : billKind(n.bill_no) === "TR" ? "BRANCH TRANSFER BILL<br>ශාඛා මාරු බිල්පත" : "BRANCH DELIVERY BILL<br>ශාඛා බෙදාහැරීමේ බිල්පත"}</span><br>${esc(from[0])} → <b>${esc(to[0])}</b><br>${esc(from[1])} → ${esc(to[1])}</div>
       <div class="dn-bill">${code128svg(n.bill_no)}<div><b>${esc(n.bill_no)}</b></div></div></div>
     <table class="dn-meta"><tr><td>Bill No / බිල් අංකය</td><td><b>${esc(n.bill_no)}</b></td></tr>
       <tr><td>Date &amp; time / දිනය සහ වේලාව</td><td><b>${esc(n.saved_lk)}</b> (Sri Lanka)</td></tr>
       <tr><td>From / සිට</td><td><b>${esc(from[0])}</b> – ${esc(from[1])}</td></tr>
-      <tr><td>To branch / ශාඛාව</td><td><b>${esc(to[0])}</b> – ${esc(to[1])}</td></tr>
+      <tr><td>To / වෙත</td><td><b>${esc(to[0])}</b> – ${esc(to[1])}</td></tr>
       <tr><td>Driver / රියදුරු</td><td><b>${esc(n.driver || "")}</b>${n.vehicle ? ` · Vehicle ${esc(n.vehicle)}` : ""}</td></tr>
       <tr><td>Prepared by (signed in) / සකස් කළේ</td><td><b>${esc(n.user_name)}</b>${n.role ? ` (${esc(n.role)})` : ""}</td></tr>
       ${n.preset ? `<tr><td>Preset used / භාවිත කළ ලැයිස්තුව</td><td>${esc(n.preset)}</td></tr>` : ""}
       ${n.note ? `<tr><td>Note / සටහන</td><td>${esc(n.note)}</td></tr>` : ""}</table>
-    <table class="dn-items"><tr><th>#</th><th>Item / භාණ්ඩය</th><th>Barcode</th><th class="n">Qty sent<br>යැවූ</th><th class="n">Qty received<br>ලැබුණු</th></tr>
-      ${n.items.map((i, k) => `<tr><td>${k + 1}</td><td>${esc(i.name_si)}<br>${esc(i.name_en)}</td><td>${esc(i.barcode || "")}</td><td class="n"><b>${i.qty}</b></td><td class="n"></td></tr>`).join("")}
-      <tr><td></td><td><b>Total pieces / මුළු කෑලි</b></td><td></td><td class="n"><b>${total}</b></td><td></td></tr></table>
+    <table class="dn-items"><tr><th>#</th><th>Item / භාණ්ඩය</th><th>Barcode</th>${n.items.some((i) => i.reason) ? "<th>Reason<br>හේතුව</th>" : ""}<th class="n">Qty sent<br>යැවූ</th><th class="n">Qty received<br>ලැබුණු</th></tr>
+      ${n.items.map((i, k) => `<tr><td>${k + 1}</td><td>${esc(i.name_si)}<br>${esc(i.name_en)}</td><td>${esc(i.barcode || "")}</td>${n.items.some((x) => x.reason) ? `<td>${i.reason ? `${REASON[i.reason][0]}<br>${REASON[i.reason][1]}` : ""}</td>` : ""}<td class="n"><b>${i.qty}</b></td><td class="n"></td></tr>`).join("")}
+      <tr><td></td><td><b>Total pieces / මුළු කෑලි</b></td><td></td>${n.items.some((x) => x.reason) ? "<td></td>" : ""}<td class="n"><b>${total}</b></td><td></td></tr></table>
     <table class="dn-sign dn-sign3"><tr><td><b>Prepared by / සකස් කළේ</b><br>${esc(n.user_name)}<br><br>Signature: ____________<br>${esc(n.saved_lk.slice(0, 16))}</td>
       <td><b>Driver / රියදුරු</b><br>${esc(n.driver || "")}<br><br>Signature: ____________<br>Date/time: ____________</td>
       <td><b>Received by / භාරගත්තේ</b><br>Name: ____________<br><br>Signature: ____________<br>Date/time: ____________</td></tr></table>
@@ -867,17 +886,23 @@ function printBranchBill(n, total, el) {
 
 // ================================================================ Branch bill: Production Store / Mini Store (Storekeeper) or Shop (Manager) -> Branch
 function viewBranchBill() {
-  const srcs = me().role === "MANAGER" ? ["SHOP"] : me().role === "ADMIN" ? ["PRODUCTION", "MINI", "SHOP"] : ["PRODUCTION", "MINI"];
+  const myLoc = me().location;
+  const srcs = me().role === "MANAGER" ? [myLoc && isBranch(myLoc) ? myLoc : "SHOP"]
+    : me().role === "ADMIN" ? ["PRODUCTION", "MINI", "SHOP", ...branches(false).map((b) => b.code)] : ["PRODUCTION", "MINI"];
+  const destOpts = (src) => isBranch(src)
+    ? [["SHOP", "Main Shop (return) – ප්‍රධාන සාප්පුව (ආපසු)"], ...branches(false).filter((b) => b.code !== src).map((b) => [b.code, `${b.name_en} – ${b.name_si}`])]
+    : branches(false).map((b) => [b.code, `${b.name_en} – ${b.name_si}`]);
+  const isReturn = () => isBranch(st.src) && document.getElementById("bbBranch").value === "SHOP";
   const brs = branches(false), presets = ((S.boot && S.boot.presets) || []).filter((p) => p.active);
   const back = `<a href="#home"><button class="secondary">← Back / ආපසු</button></a>`;
   if (!brs.length) { $app.innerHTML = `${back}<div class="card"><p>No branches yet. / තවම ශාඛා නැත.</p><a href="#branches"><button class="block">Add a branch / ශාඛාවක් එක් කරන්න</button></a></div>`; return; }
   const st = { rows: [], preset: "", confirming: false, saving: false, src: srcs[0] };
-  $app.innerHTML = `${back}<h1>${bi(MOVES.BRANCH.title)}</h1>
+  $app.innerHTML = `${back}<h1>${bi(isBranch(srcs[0]) && srcs.length === 1 ? ["Send / return (bill)", "යැවීම / ආපසු (බිල්පත)"] : MOVES.BRANCH.title)}</h1>
     <div class="card">
       <label>Send from / යවන්නේ කොහෙන්ද *</label>
-      ${srcs.length > 1 ? `<div class="row" id="bbSrc">${srcs.map((c) => `<button type="button" class="${c === st.src ? "" : "secondary"}" data-src="${c}">${esc(LOC[c][0])}<span class="si">${esc(LOC[c][1])}</span></button>`).join("")}</div>`
+      ${srcs.length > 1 ? `<div class="row wrap" id="bbSrc">${srcs.map((c) => `<button type="button" class="${c === st.src ? "" : "secondary"}" data-src="${c}">${esc(LOC[c][0])}<span class="si">${esc(LOC[c][1])}</span></button>`).join("")}</div>`
         : `<p><b>${esc(LOC[srcs[0]][0])}</b> – ${esc(LOC[srcs[0]][1])}</p>`}
-      <label>Branch / ශාඛාව *</label><select id="bbBranch"><option value="">Choose… / තෝරන්න</option>${brs.map((b) => `<option value="${esc(b.code)}">${esc(b.name_en)} – ${esc(b.name_si)}</option>`).join("")}</select>
+      <label>Send to / යවන්නේ කොහාටද *</label><select id="bbBranch"></select>
       <label>Driver name / රියදුරුගේ නම *</label><input id="bbDriver" maxlength="80" autocomplete="off">
       <label>Vehicle no. (optional) / වාහන අංකය</label><input id="bbVehicle" maxlength="30" autocapitalize="characters" autocomplete="off"></div>
     <div class="card">
@@ -896,13 +921,19 @@ function viewBranchBill() {
     reset(); S.dirty = st.rows.length > 0;
     const el = document.getElementById("bbRows");
     el.innerHTML = st.rows.length ? st.rows.map((r, i) => `<div class="line" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)">
-        <div style="flex:1">${pname(r.product)}<div class="small muted">In ${esc(LOC[st.src][0])} / ඇති: <b>${prodAvail(r.product.id, i)}</b></div></div>
+        <div style="flex:1">${pname(r.product)}<div class="small muted">In ${esc(LOC[st.src][0])} / ඇති: <b>${prodAvail(r.product.id, i)}</b></div>
+          ${isReturn() ? `<select data-r="${i}" style="margin-top:4px">${Object.keys(REASON).map((k) => `<option value="${k}" ${r.reason === k ? "selected" : ""}>${REASON[k][0]} / ${REASON[k][1]}</option>`).join("")}</select>` : ""}</div>
         <input type="number" inputmode="numeric" min="1" data-i="${i}" value="${esc(r.qty)}" placeholder="Qty" style="width:96px;text-align:center;font-size:22px;font-weight:800">
         <button class="secondary" data-x="${i}" style="flex:0 0 auto;min-height:48px;padding:4px 12px">✕</button></div>`).join("")
       : `<p class="muted">Choose a preset or scan items. / ලැයිස්තුවක් තෝරන්න හෝ ස්කෑන් කරන්න.</p>`;
     el.querySelectorAll("input[data-i]").forEach((inp) => (inp.oninput = () => { st.rows[+inp.dataset.i].qty = inp.value.trim(); reset(); }));
     el.querySelectorAll("[data-x]").forEach((b) => (b.onclick = () => { st.rows.splice(+b.dataset.x, 1); drawRows(); }));
+    el.querySelectorAll("select[data-r]").forEach((sl) => (sl.onchange = () => { st.rows[+sl.dataset.r].reason = sl.value; reset(); }));
   }
+  const drawDest = () => { const d = document.getElementById("bbBranch"), was = d.value;
+    d.innerHTML = `<option value="">Choose… / තෝරන්න</option>` + destOpts(st.src).map(([c, t]) => `<option value="${esc(c)}" ${c === was ? "selected" : ""}>${esc(t)}</option>`).join(""); };
+  drawDest();
+  document.getElementById("bbBranch").onchange = () => drawRows();
   document.getElementById("bbPreset").onchange = (ev) => {
     const p = presets.find((x) => String(x.id) === ev.target.value);
     st.preset = p ? p.name : "";
@@ -925,14 +956,14 @@ function viewBranchBill() {
   document.querySelectorAll("#bbSrc [data-src]").forEach((b) => (b.onclick = () => {
     st.src = b.dataset.src;
     document.querySelectorAll("#bbSrc [data-src]").forEach((x) => (x.className = x.dataset.src === st.src ? "" : "secondary"));
-    drawRows();
+    drawDest(); drawRows();
   }));
   drawRows();
   document.getElementById("save").onclick = async () => {
     const err = document.getElementById("bbErr"); err.textContent = "";
     const dest = document.getElementById("bbBranch").value, driver = document.getElementById("bbDriver").value.trim();
     const vehicle = document.getElementById("bbVehicle").value.trim(), note = document.getElementById("note").value.trim();
-    if (!dest) { err.textContent = "Choose the branch. / ශාඛාව තෝරන්න."; return; }
+    if (!dest) { err.textContent = "Choose where to send. / යවන තැන තෝරන්න."; return; }
     if (!driver) { err.textContent = "Write the driver's name. / රියදුරුගේ නම ලියන්න."; document.getElementById("bbDriver").focus(); return; }
     if (!st.rows.length) { err.textContent = "Add at least one item."; return; }
     for (let i = 0; i < st.rows.length; i++) {
@@ -945,17 +976,20 @@ function viewBranchBill() {
       st.confirming = true;
       document.getElementById("confirm").innerHTML = `<div class="card" style="background:#fff8ec;color:#2b1d12"><b>Please confirm / තහවුරු කරන්න</b><br>
         From <b>${esc(LOC[st.src][0])}</b> → To <b>${esc(LOC[dest][0])}</b> · Driver <b>${esc(driver)}</b>${vehicle ? ` · ${esc(vehicle)}` : ""}<br>
-        ${st.rows.map((r) => `${esc(r.product.name_en)} (${esc(r.product.name_si)}): <b>${r.qty}</b>`).join("<br>")}
+        ${st.rows.map((r) => `${esc(r.product.name_en)} (${esc(r.product.name_si)}): <b>${r.qty}</b>${isReturn() ? ` · ${REASON[r.reason || "UNSOLD"][0]}` : ""}`).join("<br>")}
         <br>Total pieces: <b>${st.rows.reduce((a, r) => a + +r.qty, 0)}</b></div>`;
       btn.textContent = "Confirm & save bill / තහවුරු කර සුරකින්න"; return;
     }
     if (st.saving) return; st.saving = true; S.busy = true; btn.disabled = true;
     const now = new Date();
-    let entry = { rid: uuid(), type: "DISPATCH", note, saved_at: now.toISOString(), saved_lk: lkTime(now), bill_no: genBill("BR"),
+    const ret = isReturn();
+    let entry = { rid: uuid(), type: "DISPATCH", note, saved_at: now.toISOString(), saved_lk: lkTime(now),
+      bill_no: genBill(ret ? "RT" : isBranch(st.src) ? "TR" : "BR"),
       source: st.src, destination: dest, driver, vehicle, preset_name: st.preset, user_id: session().user_id, user_name: me().full_name,
       offline: !navigator.onLine, status: "pending",
       items: st.rows.reduce((acc, r) => { const x = acc.find((a) => a.product_id === r.product.id);
-        if (x) x.qty += +r.qty; else acc.push({ product_id: r.product.id, barcode: r.product.barcode, name_en: r.product.name_en, name_si: r.product.name_si, qty: +r.qty });
+        if (x) x.qty += +r.qty; else acc.push({ product_id: r.product.id, barcode: r.product.barcode, name_en: r.product.name_en, name_si: r.product.name_si, qty: +r.qty,
+          ...(ret ? { reason: r.reason || "UNSOLD" } : {}) });
         return acc; }, []) };
     S.queue.unshift(entry); saveQueue(); st.rows = []; drawRows(); S.dirty = false;
     if (navigator.onLine) await syncAll();
@@ -1042,7 +1076,7 @@ function viewReceive() {
       ${d.status === "REVIEW" ? `<p class="err small">This note is waiting for Admin review. You can still record your count; it will be posted after the review.</p>` : ""}
       <p class="small muted">Count each item by hand and type the number you actually received. / ඇත්තටම ලැබුණු ගණන ටයිප් කරන්න.</p>
       ${d.items.map((i) => `<div class="line" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)">
-        <div>${pname(i)}<div class="small muted">Sent / යැවූ: <b>${i.qty}</b></div></div>
+        <div>${pname(i)}<div class="small muted">Sent / යැවූ: <b>${i.qty}</b>${i.reason ? ` · <b>${REASON[i.reason][0]} / ${REASON[i.reason][1]}</b>` : ""}</div></div>
         <input type="number" inputmode="numeric" min="0" max="${i.qty}" data-pid="${i.product_id}" data-sent="${i.qty}" style="width:110px;text-align:center;font-size:22px;font-weight:800" placeholder="?"></div>`).join("")}
       <label>Received by (name) / භාරගත් අයගේ නම *</label><input id="rcvBy" maxlength="80" value="${esc(me().full_name)}">
       <label>Note (optional) / සටහන</label><input id="rcvNote" maxlength="500">
@@ -1161,7 +1195,22 @@ async function adminBills() {
       <div class="row"><div><label>To / වෙත</label><select id="bd"><option value="">All / සියල්ල</option><option value="SHOP">Main Shop</option><option value="MINI">Mini Store</option>${branches(true).map((b) => `<option value="${esc(b.code)}">${esc(b.name_en)}</option>`).join("")}</select></div>
         <div><label>Status</label><select id="bs"><option value="">All</option><option value="IN_TRANSIT">On the way</option><option value="RECEIVED">Received ✓</option><option value="DIFFERENCE">Difference</option><option value="CLOSED">Settled</option><option value="REVIEW">Needs review</option></select></div></div>
       <button class="block" id="bgo">Show bills / පෙන්වන්න</button></div>
-    <div id="bDetail"></div><div id="bList"></div>`;
+    <div id="bReturns"></div><div id="bDetail"></div><div id="bList"></div>`;
+  const drawReturns = () => {
+    const bal = (S.boot && S.boot.balances) || {};
+    const items = products().map((p) => ({ p, q: (bal[p.id] || {}).RETURNS || 0 })).filter((x) => x.q > 0);
+    const box = document.getElementById("bReturns");
+    box.innerHTML = items.length ? `<div class="card" style="border-left:6px solid var(--bad)"><h2 style="margin-top:0">Returned expired / damaged<span class="si">ආපසු ආ කල් ඉකුත් / හානි</span></h2>
+      ${items.map((x) => `<div style="display:flex;justify-content:space-between;padding:4px 0">${pname(x.p)}<b>${x.q}</b></div>`).join("")}
+      <input id="woNote" placeholder="Admin note (optional)" style="margin:8px 0"><button class="danger block" id="woBtn">Write off all as loss / සියල්ල අලාභ ලෙස ලියා හරින්න</button></div>` : "";
+    const wb = document.getElementById("woBtn");
+    if (wb) wb.onclick = async () => {
+      if (wb.dataset.sure !== "1") { wb.dataset.sure = "1"; wb.textContent = "Tap again to confirm / තහවුරු කිරීමට නැවත ඔබන්න"; return; }
+      try { await rpc("write_off_returns", { items: items.map((x) => ({ product_id: x.p.id, qty: x.q })), note: document.getElementById("woNote").value });
+        await refreshBoot(); toast("Written off ✓", "ok"); drawReturns(); } catch (e) { toast(e.message, "bad"); }
+    };
+  };
+  drawReturns();
   let bills = [];
   const run = async () => {
     const out = document.getElementById("bList"); out.innerHTML = "Loading…";
@@ -1298,6 +1347,8 @@ async function adminReport() {
   document.getElementById("print").onclick = () => window.print();
   run();
 }
+const placeOpts = (cur) => [["", "Any place / ඕනෑම තැනක්"], ["PRODUCTION", LOC.PRODUCTION[0]], ["MINI", LOC.MINI[0]], ["SHOP", LOC.SHOP[0]],
+  ...branches(true).map((b) => [b.code, b.name_en])].map(([c, t]) => `<option value="${c}" ${c === cur ? "selected" : ""}>${esc(t)}</option>`).join("");
 async function adminStaff() {
   const pane = document.getElementById("pane");
   const draw = (list) => {
@@ -1306,6 +1357,7 @@ async function adminStaff() {
         <label>Full name / සම්පූර්ණ නම *</label><input name="n" required maxlength="80">
         <label>Username / පරිශීලක නාමය *</label><input name="u" required autocomplete="off" autocapitalize="none" pattern="[A-Za-z0-9._\\-]{3,30}" title="3-30 letters or numbers, no spaces">
         <label>Password / මුරපදය * (6+)</label><input name="p" required minlength="6" autocomplete="new-password">
+        <label>Place (optional) / ස්ථානය</label><select name="l">${placeOpts("")}</select>
         <label>Role / භූමිකාව *</label><select name="r">${["STOREKEEPER", "MANAGER", "CASHIER", "ADMIN"].map((k) => `<option value="${k}">${ROLE[k][0]} – ${ROLE[k][1]}</option>`).join("")}</select>
         <button class="block" id="nsBtn">Create / සාදන්න</button></form>
         <p class="small muted">Give the staff member their username and password. They can sign in on any phone.</p></div>
@@ -1315,6 +1367,7 @@ async function adminStaff() {
         ${u.role === "PENDING" ? `<span class="st review">NEW – needs a role</span>` : ""} ${u.active ? "" : `<span class="st cancelled">switched off</span>`}
         <div class="row" style="margin-top:8px"><select data-f="role">${Object.keys(ROLE).map((k) => `<option value="${k}" ${k === u.role ? "selected" : ""}>${ROLE[k][0]}</option>`).join("")}</select>
           <button class="secondary" data-f="active" data-v="${u.active ? 0 : 1}">${u.active ? "Switch off" : "Switch on"}</button></div>
+        <label class="small">Works at / වැඩ කරන ස්ථානය</label><select data-f="loc">${placeOpts(u.location || "")}</select>
         <div class="row"><input type="password" placeholder="New password (6+)" data-f="pw"><button class="secondary" data-f="setpw">Set</button></div></div>`).join("")}`;
     const upd = async (uid, p, msg) => { try { draw(await rpc("admin_update_staff", { user_id: uid, ...p })); toast(msg, "ok"); } catch (e) { toast(e.message, "bad"); } };
     const f = document.getElementById("ns");
@@ -1329,7 +1382,7 @@ async function adminStaff() {
         if (!res.ok) throw new Error(authMsg(data));
         const uid = (data.user && data.user.id) || data.id;
         if (!uid) throw new Error("Sign-in was not created – please try again");
-        draw(await rpc("admin_update_staff", { user_id: uid, role }));
+        draw(await rpc("admin_update_staff", { user_id: uid, role, location: f.l.value }));
         toast(`${uname} created as ${ROLE[role][0]} ✓`, "ok", 6000);
       } catch (e) { toast(e.message, "bad", 7000); btn.disabled = false; btn.textContent = "Create / සාදන්න"; }
     };
@@ -1337,6 +1390,7 @@ async function adminStaff() {
       const uid = c.dataset.uid;
       c.querySelector('[data-f="role"]').onchange = (e) => upd(uid, { role: e.target.value }, "Role saved");
       c.querySelector('[data-f="active"]').onclick = (e) => upd(uid, { active: e.target.dataset.v === "1" }, "Saved");
+      c.querySelector('[data-f="loc"]').onchange = (e) => upd(uid, { location: e.target.value }, "Place saved");
       c.querySelector('[data-f="setpw"]').onclick = async () => {
         try { await rpc("admin_set_password", { user_id: uid, password: c.querySelector('[data-f="pw"]').value }); toast("Password changed", "ok"); }
         catch (e) { toast(e.message, "bad"); }
