@@ -32,7 +32,7 @@ const LOC = {
   BAKERY: ["Bakery", "බේකරිය"],
   PRODUCTION: ["Production Store (Main Store)", "නිෂ්පාදන ගබඩාව (ප්‍රධාන ගබඩාව)"],
   MINI: ["Mini Store", "කුඩා ගබඩාව"],
-  SHOP: ["Shop", "සාප්පුව"],
+  SHOP: ["Main Shop", "ප්‍රධාන සාප්පුව"],
   TRANSIT: ["In transit to Shop", "සාප්පුවට යමින්"],
   LOSS: ["Written off", "අලාභ ලෙස සටහන් කළ"],
 };
@@ -41,9 +41,9 @@ const MOVES = {
                 qty: ["Finished pieces received", "ලැබුණු නිමි කෑලි ගණන"], roles: ["STOREKEEPER", "ADMIN"] },
   TRANSFER:   { title: ["Send to Mini Store", "කුඩා ගබඩාවට යැවීම"], from: "PRODUCTION", to: "MINI",
                 qty: ["Quantity sent", "යවන ප්‍රමාණය"], roles: ["STOREKEEPER", "ADMIN"] },
-  COLLECTION: { title: ["Collect for Shop", "සාප්පුවට ලබා ගැනීම"], from: "MINI", to: "SHOP",
+  COLLECTION: { title: ["Collect for Main Shop", "ප්‍රධාන සාප්පුවට ලබා ගැනීම"], from: "MINI", to: "SHOP",
                 qty: ["Quantity physically collected", "ගණන් කර ගත් සැබෑ ප්‍රමාණය"], roles: ["MANAGER", "ADMIN"], note: true },
-  DISPATCH:   { title: ["Send directly to Shop", "කෙලින්ම සාප්පුවට යැවීම"], from: "PRODUCTION", to: "TRANSIT",
+  DISPATCH:   { title: ["Send directly to Main Shop", "කෙලින්ම ප්‍රධාන සාප්පුවට යැවීම"], from: "PRODUCTION", to: "TRANSIT",
                 qty: ["Quantity sent", "යවන ප්‍රමාණය"], roles: ["STOREKEEPER", "MANAGER", "ADMIN"] },
   RECEIPT:    { title: ["Receive delivery (Shop / Branch)", "භාණ්ඩ භාරගැනීම (සාප්පුව / ශාඛාව)"], from: "TRANSIT", to: "SHOP", roles: ["MANAGER", "CASHIER", "ADMIN"] },
   BRANCH:     { title: ["Send to Branch (bill)", "ශාඛාවට යැවීම (බිල්පත)"], from: "PRODUCTION", to: "TRANSIT", roles: ["STOREKEEPER"] },
@@ -75,7 +75,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
-const APP_VERSION = "2.6.0";
+const APP_VERSION = "2.7.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -209,7 +209,7 @@ async function syncEntry(e) {
       offline: !!e.offline, bill_no: e.bill_no, received_by: e.received_by,
       destination: e.type === "DISPATCH" ? e.destination || "SHOP" : undefined, source: e.type === "DISPATCH" ? e.source || "PRODUCTION" : undefined, driver: e.driver, vehicle: e.vehicle, preset_name: e.preset_name,
       items: e.items.map((i) => ({ product_id: i.product_id, qty: i.qty })),
-      batches: e.type === "TRANSFER" && e.items.some((i) => i.batch_no)
+      batches: (e.type === "TRANSFER" || e.type === "PRODUCTION") && e.items.some((i) => i.batch_no)
         ? e.items.map((i) => ({ product_id: i.product_id, batch_no: i.batch_no, mfd: i.mfd, exp: i.exp, rack_size: i.rack_size })) : undefined });
   } catch (err) {
     if (err.network) { e.offline = true; e.message = "Waiting for internet"; return "net"; }
@@ -396,7 +396,7 @@ function viewHome() {
                                              ["#move-DISPATCH", MOVES.DISPATCH.title], ["#branchbill", MOVES.BRANCH.title],
                                              ["#branches", ["Branches & presets", "ශාඛා සහ ලැයිස්තු"]], ["#additem", ["Add new item", "අලුත් භාණ්ඩයක් එක් කරන්න"]], ["#labels", ["Barcode labels (A4)", "බාර්කෝඩ් ලේබල (A4)"]]);
   if (u.role === "MANAGER") actions.push(["#move-COLLECTION", MOVES.COLLECTION.title], ["#move-DISPATCH", MOVES.DISPATCH.title],
-                                         ["#branchbill", ["Send from Shop to Branch (bill)", "සාප්පුවෙන් ශාඛාවට යැවීම (බිල්පත)"]], ["#receive", MOVES.RECEIPT.title]);
+                                         ["#branchbill", ["Send from Main Shop to Branch (bill)", "ප්‍රධාන සාප්පුවෙන් ශාඛාවට යැවීම (බිල්පත)"]], ["#receive", MOVES.RECEIPT.title]);
   if (u.role === "CASHIER") actions.push(["#receive", MOVES.RECEIPT.title]);
   if (u.role === "ADMIN") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#move-TRANSFER", MOVES.TRANSFER.title],
                                        ["#branchbill", MOVES.BRANCH.title], ["#move-DISPATCH", MOVES.DISPATCH.title], ["#move-COLLECTION", MOVES.COLLECTION.title],
@@ -467,13 +467,15 @@ async function decodePhoto(file, onCode) {
     if (f.length) onCode(f[0].rawValue); else toast("No barcode found in the photo – try again closer", "bad");
   } catch (e) { toast("Could not read photo: " + e.message, "bad"); }
 }
-function scannerHtml() {
+function scannerHtml(pick) {
   return `<label>Scan barcode / බාර්කෝඩ් ස්කෑන් කරන්න</label>
     <button class="block" id="camBtn">📷 Scan with camera / කැමරාවෙන් ස්කෑන්</button><div id="cam"></div>
     <div class="row"><input id="code" autocomplete="off" autocapitalize="characters" placeholder="or type / Bluetooth scanner">
       <button id="lookup" style="flex:0 0 auto">OK</button></div>
     <label class="small muted" style="font-weight:400"><u id="photoLink">Camera not working? Take a photo of the barcode</u>
-      <input type="file" id="photo" accept="image/*" capture="environment"></label>`;
+      <input type="file" id="photo" accept="image/*" capture="environment"></label>
+    ${pick ? `<label>Or choose the item / නැත්නම් භාණ්ඩය තෝරන්න</label><select id="pick"><option value="">Choose… / තෝරන්න</option>
+      ${products().map((p) => `<option value="${esc(p.barcode)}">${esc(p.name_si)} – ${esc(p.name_en)} (${esc(p.barcode)})</option>`).join("")}</select>` : ""}`;
 }
 function wireScanner(onCode) {
   const inp = document.getElementById("code");
@@ -483,6 +485,8 @@ function wireScanner(onCode) {
   document.getElementById("camBtn").onclick = () => startCamera(onCode);
   const ph = document.getElementById("photo");
   ph.onchange = () => { if (ph.files[0]) decodePhoto(ph.files[0], onCode); ph.value = ""; };
+  const pk = document.getElementById("pick");
+  if (pk) pk.onchange = () => { const c = pk.value; pk.value = ""; if (c) onCode(c); };
 }
 
 // ================================================================ stock movement screen
@@ -495,7 +499,7 @@ function viewMove(type) {
     <h1>${bi(M.title)}</h1>
     <p class="muted">${esc(LOC[M.from][0])} → <b>${esc(LOC[M.to][0])}</b><br><span class="small">${esc(LOC[M.from][1])} → ${esc(LOC[M.to][1])}</span></p>
     ${M.from !== "BAKERY" ? `<div class="card" id="srcBal"></div>` : ""}
-    <div class="card">${scannerHtml()}<div id="found"></div></div>
+    <div class="card">${scannerHtml(true)}<div id="found"></div></div>
     <div class="card"><h2 style="margin-top:0">Items to save<span class="si">සුරැකීමට ඇති භාණ්ඩ</span></h2>
       <div class="lines" id="lines"></div>
       ${M.note ? `<label>Collection note / ලබා ගැනීමේ සටහන *</label><textarea id="note" maxlength="500" placeholder="e.g. For evening counter"></textarea>`
@@ -534,11 +538,13 @@ function viewMove(type) {
     f.innerHTML = `<div class="card found">
       <div style="font-size:22px">${pname(p)}</div><div class="small muted">Barcode ${esc(p.barcode)}</div>
       ${av === null ? "" : `<p>Available at ${esc(LOC[M.from][0])}: <b id="avail" data-pid="${p.id}">${av}</b> <span class="small muted">(තිබෙන)</span></p>`}
-      ${type === "TRANSFER" ? `<div class="batchbox">
-        <label>Batch No / කාණ්ඩ අංකය *</label><input id="bBatch" maxlength="40" autocomplete="off" autocapitalize="characters">
+      ${(type === "TRANSFER" || type === "PRODUCTION") ? `<div class="batchbox">
+        <label>Batch No / කාණ්ඩ අංකය *</label><input id="bBatch" maxlength="40" autocomplete="off" autocapitalize="characters" list="bList">
+        <datalist id="bList">${type === "TRANSFER" ? prodBatches(p.id).map((b) => `<option value="${esc(b.batch_no)}">${esc(b.mfd)} → ${esc(b.exp)} · ${b.qty} pcs</option>`).join("") : ""}</datalist>
+        ${type === "TRANSFER" && prodBatches(p.id).length ? `<div class="small muted">Today's production batches – tap one / අද නිෂ්පාදන කාණ්ඩ:</div><div class="chips">${prodBatches(p.id).slice(0, 6).map((b) => `<button type="button" class="secondary chip" data-bn="${esc(b.batch_no)}">${esc(b.batch_no)}<span class="small"> ${esc(b.mfd.slice(5))}</span></button>`).join("")}</div>` : ""}
         <div class="row"><div><label>MFD / නිෂ්පාදිත දිනය *</label><input id="bMfd" type="date" value="${todayLk()}"></div>
           <div><label>EXP / කල් ඉකුත් දිනය *</label><input id="bExp" type="date"></div></div>
-        <label>How many on one rack / රාක්කයකට කීයද *</label><input id="bRack" type="number" inputmode="numeric" min="1" value="${esc(rackSize(p))}"></div>` : ""}
+        ${type === "TRANSFER" ? `<label>How many on one rack / රාක්කයකට කීයද *</label><input id="bRack" type="number" inputmode="numeric" min="1" value="${esc(rackSize(p))}">` : ""}</div>` : ""}
       <label>${bi(M.qty)}</label>
       <div class="qty"><button class="secondary" id="minus">−</button>
         <input id="qty" type="number" inputmode="numeric" min="1" step="1" pattern="[0-9]*">
@@ -546,6 +552,11 @@ function viewMove(type) {
       <p id="qerr" class="err"></p>
       <button class="block" id="add">Add / එක් කරන්න</button></div>`;
     const q = document.getElementById("qty"); (document.getElementById("bBatch") || q).focus();
+    const fillBatch = (bn) => { const b = prodBatches(p.id).find((x) => x.batch_no === bn.trim().toUpperCase());
+      if (b) { document.getElementById("bBatch").value = b.batch_no; document.getElementById("bMfd").value = b.mfd; document.getElementById("bExp").value = b.exp; } };
+    const bb = document.getElementById("bBatch");
+    if (bb) bb.addEventListener("change", () => fillBatch(bb.value));
+    f.querySelectorAll("[data-bn]").forEach((c) => (c.onclick = () => { fillBatch(c.dataset.bn); q.focus(); }));
     document.getElementById("minus").onclick = () => (q.value = Math.max(1, (+q.value || 1) - 1));
     document.getElementById("plus").onclick = () => (q.value = (+q.value || 0) + 1);
     const add = () => {
@@ -554,15 +565,17 @@ function viewMove(type) {
       const avNow = available(p.id);
       if (avNow !== null && n > avNow) { qe.textContent = `Only ${avNow} available – you cannot take more / ${avNow} ක් පමණි`; return; }
       let bt = null;
-      if (type === "TRANSFER") {
+      if ((type === "TRANSFER" || type === "PRODUCTION")) {
         bt = { batch_no: document.getElementById("bBatch").value.trim().toUpperCase(), mfd: document.getElementById("bMfd").value,
-               exp: document.getElementById("bExp").value, rack_size: Number(document.getElementById("bRack").value) };
-        if (st.lines.some((l) => l.product.id === p.id)) { qe.textContent = "This item is already on the bill – remove it (✕) to change it."; return; }
+               exp: document.getElementById("bExp").value, rack_size: type === "TRANSFER" ? Number(document.getElementById("bRack").value) : null };
+        if (st.lines.some((l) => l.product.id === p.id)) { qe.textContent = "This item is already on the list – remove it (✕) to change it."; return; }
         if (!bt.batch_no) { qe.textContent = "Write the batch number / කාණ්ඩ අංකය ලියන්න"; return; }
         if (!bt.mfd || !bt.exp) { qe.textContent = "Choose the manufacture and expiry dates / දින තෝරන්න"; return; }
         if (bt.exp < bt.mfd) { qe.textContent = "Expiry date is before the manufacture date"; return; }
-        if (!Number.isInteger(bt.rack_size) || bt.rack_size < 1) { qe.textContent = "Write how many go on one rack / රාක්කයකට කීයද ලියන්න"; return; }
-        rememberRack(p.id, bt.rack_size);
+        if (type === "TRANSFER") {
+          if (!Number.isInteger(bt.rack_size) || bt.rack_size < 1) { qe.textContent = "Write how many go on one rack / රාක්කයකට කීයද ලියන්න"; return; }
+          rememberRack(p.id, bt.rack_size);
+        }
       }
       st.lines.push({ product: p, qty: n, ...(bt || {}) }); f.innerHTML = ""; drawLines(); drawSrc();
       toast(`${p.name_en}: ${n} added`, "ok", 1200);
@@ -575,7 +588,7 @@ function viewMove(type) {
   function drawLines() {
     st.confirming = false; document.getElementById("confirm").innerHTML = "";
     const el = document.getElementById("lines");
-    el.innerHTML = st.lines.length ? st.lines.map((l, i) => `<div class="line"><div>${pname(l.product)}${l.batch_no ? `<div class="small">Batch <b>${esc(l.batch_no)}</b> · MFD ${esc(l.mfd)} · EXP ${esc(l.exp)}<br>${racks(l.qty, l.rack_size).length} rack(s): ${racks(l.qty, l.rack_size).join(" + ")}</div>` : ""}</div>
+    el.innerHTML = st.lines.length ? st.lines.map((l, i) => `<div class="line"><div>${pname(l.product)}${l.batch_no ? `<div class="small">Batch <b>${esc(l.batch_no)}</b> · MFD ${esc(l.mfd)} · EXP ${esc(l.exp)}${l.rack_size ? `<br>${racks(l.qty, l.rack_size).length} rack(s): ${racks(l.qty, l.rack_size).join(" + ")}` : ""}</div>` : ""}</div>
       <div><b>${l.qty}</b> <button class="secondary" data-i="${i}">✕</button></div></div>`).join("")
       : `<p class="muted">Nothing scanned yet / තවම ස්කෑන් කර නැත</p>`;
     el.querySelectorAll("button[data-i]").forEach((b) => (b.onclick = () => { st.lines.splice(+b.dataset.i, 1); drawLines(); drawSrc(); }));
@@ -591,7 +604,7 @@ function viewMove(type) {
       st.confirming = true;
       document.getElementById("confirm").innerHTML = `<div class="card" style="background:#fff8ec"><b>Please confirm / තහවුරු කරන්න</b><br>
         ${esc(LOC[M.from][0])} → ${esc(LOC[M.to][0])}<br>
-        ${st.lines.map((l) => `${esc(l.product.name_en)} (${esc(l.product.name_si)}): <b>${l.qty}</b>${l.batch_no ? ` · batch ${esc(l.batch_no)} · EXP ${esc(l.exp)} · ${racks(l.qty, l.rack_size).length} token(s)` : ""}`).join("<br>")}
+        ${st.lines.map((l) => `${esc(l.product.name_en)} (${esc(l.product.name_si)}): <b>${l.qty}</b>${l.batch_no ? ` · batch ${esc(l.batch_no)} · MFD ${esc(l.mfd)} · EXP ${esc(l.exp)}${l.rack_size ? ` · ${racks(l.qty, l.rack_size).length} token(s)` : ""}` : ""}`).join("<br>")}
         ${note ? `<br>Note: ${esc(note)}` : ""}</div>`;
       btn.textContent = "Confirm & save / තහවුරු කර සුරකින්න"; return;
     }
@@ -688,7 +701,7 @@ function entryCard(e) {
     <div style="margin-top:6px">${esc((LOC[effect(e).from || t.from] || ["?"])[0])} → <b>${esc((LOC[e.type === "DISPATCH" ? e.destination || "SHOP" : effect(e).to] || ["?"])[0])}</b></div>
     ${e.driver ? `<div class="small">🚚 Driver <b>${esc(e.driver)}</b>${e.vehicle ? ` · ${esc(e.vehicle)}` : ""}</div>` : ""}
     ${e.bill_no ? `<div style="margin-top:4px">🧾 Bill <b>${esc(e.bill_no)}</b></div>` : ""}
-    ${(m ? m.items : e.items).map((i) => `<div style="display:flex;justify-content:space-between"><span>${esc(i.name_si)} / ${esc(i.name_en)}</span><b>${i.qty}${i.sent != null ? ` <span class="small muted">of ${i.sent} sent</span>` : ""}</b></div>`).join("")}
+    ${(m ? m.items : e.items).map((i) => `<div style="display:flex;justify-content:space-between"><span>${esc(i.name_si)} / ${esc(i.name_en)}${i.batch_no ? `<br><span class="small muted">Batch ${esc(i.batch_no)} · MFD ${esc(i.mfd)} · EXP ${esc(i.exp)}</span>` : ""}</span><b>${i.qty}${i.sent != null ? ` <span class="small muted">of ${i.sent} sent</span>` : ""}</b></div>`).join("")}
     ${e.received_by ? `<div class="small">✍ Received by <b>${esc(e.received_by)}</b></div>` : ""}
     <div class="small" style="margin-top:6px">👤 <b>${esc(e.user_name)}</b><br>🕒 Saved ${esc(e.saved_lk)} <span class="muted">Sri Lanka time</span>
       ${m && m.received_at_lk && e.offline ? `<br>☁ Reached server ${esc(m.received_at_lk)}` : ""}
@@ -745,6 +758,7 @@ function viewEntries() {
 
 // ================================================================ rack tokens (2 x 2 in, 3 columns, 1 cm gap, 12 per A4)
 function racks(qty, size) { const out = []; size = Math.max(1, +size || qty); for (let left = qty; left > 0; left -= size) out.push(Math.min(size, left)); return out; }
+function prodBatches(pid) { return ((S.boot && S.boot.prod_batches) || []).filter((b) => b.product_id === pid); }
 function rackSize(p) { const mine = LS.get("racks", {}); return mine[p.id] || p.rack_size || ""; }
 function rememberRack(pid, n) { const mine = LS.get("racks", {}); mine[pid] = n; LS.set("racks", mine); }
 function tokenSheets(n) {
@@ -781,7 +795,7 @@ function printDeliveryNote(n) {
   if (n.dest && n.dest !== "SHOP") return printBranchBill(n, total, el);
   el.innerHTML = `<div class="dn">
     <div class="dn-head"><div><b class="dn-co">New Monis Bakery &amp; Restaurant (Pvt) Ltd</b><br>
-      <span class="dn-title">DELIVERY NOTE / බෙදාහැරීමේ පත්‍රිකාව</span><br>Production Store → Shop (direct)<br>නිෂ්පාදන ගබඩාව → සාප්පුව</div>
+      <span class="dn-title">DELIVERY NOTE / බෙදාහැරීමේ පත්‍රිකාව</span><br>Production Store → Main Shop (direct)<br>නිෂ්පාදන ගබඩාව → ප්‍රධාන සාප්පුව</div>
       <div class="dn-bill">${code128svg(n.bill_no)}<div><b>${esc(n.bill_no)}</b></div></div></div>
     <table class="dn-meta"><tr><td>Bill No / බිල් අංකය</td><td><b>${esc(n.bill_no)}</b></td></tr>
       <tr><td>Date &amp; time / දිනය සහ වේලාව</td><td><b>${esc(n.saved_lk)}</b> (Sri Lanka)</td></tr>
@@ -869,7 +883,7 @@ function viewBranchBill() {
     <div class="card">
       <label>Preset (saved item list) / සුරැකි ලැයිස්තුව</label>
       <select id="bbPreset"><option value="">— None / නැත —</option>${presets.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join("")}</select>
-      ${scannerHtml().replace("Scan barcode / බාර්කෝඩ් ස්කෑන් කරන්න", "Add another item / තවත් භාණ්ඩයක්")}<p id="bbFind" class="err"></p></div>
+      ${scannerHtml(true).replace("Scan barcode / බාර්කෝඩ් ස්කෑන් කරන්න", "Add another item / තවත් භාණ්ඩයක්")}<p id="bbFind" class="err"></p></div>
     <div class="card"><h2 style="margin-top:0">Items & quantities<span class="si">භාණ්ඩ සහ ප්‍රමාණ</span></h2>
       <div id="bbRows"></div>
       <label>Note (optional) / සටහන</label><input id="note" maxlength="500">
@@ -1023,7 +1037,7 @@ function viewReceive() {
     S.dirty = true;
     box.innerHTML = `<div class="card found">
       <div style="font-size:20px">🧾 <b>${esc(d.bill_no)}</b></div>
-      <div>To / වෙත: <b>${esc(d.dest_name || "Shop")}</b> ${d.dest_name_si ? `– ${esc(d.dest_name_si)}` : ""}${d.driver ? `<br><span class="small">🚚 Driver ${esc(d.driver)}${d.vehicle ? " · " + esc(d.vehicle) : ""}</span>` : ""}</div>
+      <div>To / වෙත: <b>${esc(d.dest_name || "Main Shop")}</b> ${d.dest_name_si ? `– ${esc(d.dest_name_si)}` : ""}${d.driver ? `<br><span class="small">🚚 Driver ${esc(d.driver)}${d.vehicle ? " · " + esc(d.vehicle) : ""}</span>` : ""}</div>
       <div class="small">Sent by <b>${esc(d.user_name)}</b> · ${esc(d.saved_at_lk)} (Sri Lanka)${d.note ? `<br>📝 ${esc(d.note)}` : ""}</div>
       ${d.status === "REVIEW" ? `<p class="err small">This note is waiting for Admin review. You can still record your count; it will be posted after the review.</p>` : ""}
       <p class="small muted">Count each item by hand and type the number you actually received. / ඇත්තටම ලැබුණු ගණන ටයිප් කරන්න.</p>
@@ -1144,7 +1158,7 @@ async function adminBills() {
   const wk = lkTime(Date.now() - 6 * 864e5).slice(0, 10);
   pane.innerHTML = `<h1>Bills dashboard<span class="si">බිල්පත් පුවරුව</span></h1>
     <div class="card noprint"><div class="row"><div><label>From / සිට</label><input type="date" id="bf" value="${wk}"></div><div><label>To / දක්වා</label><input type="date" id="bt" value="${t}"></div></div>
-      <div class="row"><div><label>To / වෙත</label><select id="bd"><option value="">All / සියල්ල</option><option value="SHOP">Shop</option><option value="MINI">Mini Store</option>${branches(true).map((b) => `<option value="${esc(b.code)}">${esc(b.name_en)}</option>`).join("")}</select></div>
+      <div class="row"><div><label>To / වෙත</label><select id="bd"><option value="">All / සියල්ල</option><option value="SHOP">Main Shop</option><option value="MINI">Mini Store</option>${branches(true).map((b) => `<option value="${esc(b.code)}">${esc(b.name_en)}</option>`).join("")}</select></div>
         <div><label>Status</label><select id="bs"><option value="">All</option><option value="IN_TRANSIT">On the way</option><option value="RECEIVED">Received ✓</option><option value="DIFFERENCE">Difference</option><option value="CLOSED">Settled</option><option value="REVIEW">Needs review</option></select></div></div>
       <button class="block" id="bgo">Show bills / පෙන්වන්න</button></div>
     <div id="bDetail"></div><div id="bList"></div>`;
@@ -1159,7 +1173,7 @@ async function adminBills() {
       out.innerHTML = `<p class="small muted">${bills.length} bill(s) · ${esc(r.from)} to ${esc(r.to)} (Sri Lanka time) · tap a bill number to open it</p>
         <div class="scroll"><table class="stack"><thead><tr><th>Bill No</th><th>Date &amp; time</th><th>From → To</th><th>Driver</th><th>Prepared by</th><th class="n">Pieces</th><th>Status</th><th>Confirmed by</th></tr></thead><tbody>
         ${bills.map((m) => { const s = billState(m); return `<tr><td><button class="secondary" data-bill="${m.id}" style="min-height:40px;padding:4px 10px;font-size:15px">🧾 ${esc(m.bill_no)}</button></td>
-          <td class="small" style="white-space:nowrap">${esc(m.saved_at_lk)}</td><td>${esc(m.from_name || "")} → ${esc(m.dest_name || "Shop")}</td><td>${esc(m.driver || "–")}</td><td>${esc(m.user_name)}</td>
+          <td class="small" style="white-space:nowrap">${esc(m.saved_at_lk)}</td><td>${esc(m.from_name || "")} → ${esc(m.dest_name || "Main Shop")}</td><td>${esc(m.driver || "–")}</td><td>${esc(m.user_name)}</td>
           <td class="n">${pcs(m)}</td><td><span class="st ${s[2]}">${esc(s[0])}</span></td>
           <td class="small">${m.receipt ? `<b>${esc(m.receipt.user_name)}</b><br>${esc(m.receipt.saved_at_lk)}` : "–"}</td></tr>`; }).join("")}</tbody></table></div>`;
       out.querySelectorAll("[data-bill]").forEach((b) => (b.onclick = () => showBill(bills.find((x) => x.id === +b.dataset.bill))));
@@ -1173,7 +1187,7 @@ async function adminBills() {
       <div class="row"><h2 style="margin:0">🧾 ${esc(m.bill_no)}</h2><span style="flex:0 0 auto"><span class="st ${s[2]}">${esc(s[0])}</span></span></div>
       ${code128svg(m.bill_no).replace("<svg", '<svg style="width:100%;max-width:300px;height:56px;display:block;margin:8px 0"')}
       <div class="kv"><span>Date &amp; time</span><b>${esc(m.saved_at_lk)} (Sri Lanka)</b>
-        <span>From → To</span><b>${esc(m.from_name || LOC.PRODUCTION[0])} → ${esc(m.dest_name || "Shop")}</b>
+        <span>From → To</span><b>${esc(m.from_name || LOC.PRODUCTION[0])} → ${esc(m.dest_name || "Main Shop")}</b>
         ${m.driver ? `<span>Driver</span><b>${esc(m.driver)}${m.vehicle ? " · " + esc(m.vehicle) : ""}</b>` : ""}
         <span>Prepared by</span><b>${esc(m.user_name)} (${esc((ROLE[m.user_role] || [""])[0])})</b>
         ${m.preset_name ? `<span>Preset</span><b>${esc(m.preset_name)}</b>` : ""}

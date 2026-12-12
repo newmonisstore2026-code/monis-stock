@@ -189,8 +189,8 @@ async def ui_tests(wel, pan):
 
         # 3) Manager: Shop -> Panadura
         mctx, mp = await phone("manager1")
-        check("Manager home has 'Send from Shop to Branch (bill)'", await mp.is_visible("text=Send from Shop to Branch"))
-        await mp.click("text=Send from Shop to Branch")
+        check("Manager home has 'Send from Main Shop to Branch (bill)'", await mp.is_visible("text=Send from Main Shop to Branch"))
+        await mp.click("text=Send from Main Shop to Branch")
         await mp.wait_for_selector("#bbBranch")
         check("Manager sends only from the Shop", "Shop" in await mp.inner_text("#app .card") and await mp.locator("#bbSrc").count() == 0)
         await mp.select_option("#bbBranch", pan); await mp.fill("#bbDriver", "Kasun")

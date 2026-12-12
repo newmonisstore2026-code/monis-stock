@@ -60,7 +60,9 @@ async def scan_add(page, code, qty):
     await page.wait_for_selector("#qty")
     await page.fill("#qty", str(qty))
     if await page.locator("#bBatch").count():  # v2.5: Mini Store bill needs batch, dates and rack size
-        await page.fill("#bBatch", "B-" + code); await page.fill("#bExp", "2099-12-31"); await page.fill("#bRack", "50")
+        await page.fill("#bBatch", "B-" + code); await page.fill("#bExp", "2099-12-31")
+        if await page.locator("#bRack").count():
+            await page.fill("#bRack", "50")
     await page.click("#add")
 
 
@@ -113,7 +115,7 @@ async def main():
         roles = dict(r.split("|") for r in q("select string_agg(username||'|'||role, ',') from nm.staff;").split(","))
         check("Admin gave roles from the Staff screen", roles["store1"] == "STOREKEEPER" and roles["manager1"] == "MANAGER", roles)
         await store.click("#chk"); await store.wait_for_selector("text=Production intake")
-        await mgr.click("#chk"); await mgr.wait_for_selector("text=Collect for Shop")
+        await mgr.click("#chk"); await mgr.wait_for_selector("text=Collect for Main Shop")
         sw = await store.evaluate("navigator.serviceWorker.ready.then(r => !!r.active)")
         check("App installed its offline service worker", sw)
 
@@ -165,7 +167,7 @@ async def main():
         mgr = await mctx.new_page()                  # reopen it, still offline, server still down
         mgr.on("pageerror", lambda e: print("   [manager JS error]", e))
         await mgr.goto(BASE)
-        await mgr.wait_for_selector("text=Collect for Shop", timeout=10000)
+        await mgr.wait_for_selector("text=Collect for Main Shop", timeout=10000)
         check("App reopened with no internet and no server", True)
         await mgr.goto(BASE + "#entries")
         await mgr.wait_for_selector(".entry")

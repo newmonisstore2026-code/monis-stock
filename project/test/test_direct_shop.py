@@ -109,8 +109,8 @@ async def ui_tests(st_uid):
             return ctx, pg
 
         sctx, sp = await phone("stores")
-        check("Storekeeper home has 'Send directly to Shop'", await sp.is_visible("text=Send directly to Shop"))
-        await sp.click("text=Send directly to Shop")
+        check("Storekeeper home has 'Send directly to Shop'", await sp.is_visible("text=Send directly to Main Shop"))
+        await sp.click("text=Send directly to Main Shop")
         for bc, n in (("NM1001", 12), ("NM1003", 6)):
             await sp.fill("#code", bc); await sp.press("#code", "Enter"); await sp.fill("#qty", str(n)); await sp.click("#add")
         await sp.fill("#note", "Evening rush order")

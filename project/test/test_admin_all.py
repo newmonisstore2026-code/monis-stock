@@ -53,9 +53,9 @@ async def ui_tests(wel):
 
         actx, ap = await phone("owner")
         home = await ap.inner_text("#app")
-        check("Admin home has every job + version 2.6.0",
-              all(x in home for x in ("Production intake", "Send to Mini Store", "Send to Branch (bill)", "Send directly to Shop",
-                                      "Collect for Shop", "Receive delivery", "Bills dashboard", "Staff sign-ins", "App version 2.6.0")))
+        check("Admin home has every job + version 2.7.0",
+              all(x in home for x in ("Production intake", "Send to Mini Store", "Send to Branch (bill)", "Send directly to Main Shop",
+                                      "Collect for Main Shop", "Receive delivery", "Bills dashboard", "Staff sign-ins", "App version 2.7.0")))
         # Admin creates a staff sign-in
         await ap.goto(BASE + "#admin-staff"); await ap.wait_for_selector("#ns")
         await ap.fill("#ns input[name=n]", "Kamal Perera"); await ap.fill("#ns input[name=u]", "kamal")
@@ -75,13 +75,25 @@ async def ui_tests(wel):
 
         # Admin does the jobs: production intake, Mini Store bill with tokens, Shop -> branch bill, receive
         await ap.goto(BASE + "#home"); await ap.click("text=Production intake")
-        for bc, q in (("NM1002", 80), ("NM1003", 60)):
-            await ap.fill("#code", bc); await ap.press("#code", "Enter"); await ap.fill("#qty", str(q)); await ap.click("#add")
+        check("Production intake has a 'choose the item' list", await ap.locator("#pick option").count() >= 4)
+        await ap.select_option("#pick", "NM1002")
+        await ap.fill("#qty", "80"); await ap.click("#add")
+        check("Production needs a batch number", "batch number" in await ap.inner_text("#qerr"))
+        check("No rack size asked at production", await ap.locator("#bRack").count() == 0)
+        await ap.fill("#bBatch", "rk-1212"); await ap.fill("#bMfd", "2026-12-12"); await ap.fill("#bExp", "2026-12-26"); await ap.click("#add")
+        await ap.fill("#code", "NM1003"); await ap.press("#code", "Enter")
+        await ap.fill("#bBatch", "LT-1212"); await ap.fill("#bExp", "2026-12-19"); await ap.fill("#qty", "60"); await ap.click("#add")
         await ap.click("#save"); await ap.click("#save"); await ap.wait_for_selector("#lastEntry .entry")
-        check("Admin production intake synced", "Synced" in await ap.inner_text("#lastEntry .entry") and stock("PRODUCTION", "NM1002") == 80)
+        card = await ap.inner_text("#lastEntry .entry")
+        check("Admin production intake synced with batch, MFD, EXP", "Synced" in card and "RK-1212" in card and "2026-12-26" in card and stock("PRODUCTION", "NM1002") == 80, card[:160])
+        bts = M.psql(DB, "select string_agg(batch_no||':'||mfd||':'||exp||':'||coalesce(rack_size::text,'-'), ',' order by batch_no) from nm.movement_batches;")
+        check("Batches saved on the server (no rack size for production)", bts == "LT-1212:2026-12-12:2026-12-19:-,RK-1212:2026-12-12:2026-12-26:-", bts)
         await ap.goto(BASE + "#move-TRANSFER"); await ap.wait_for_selector("#code")
         await ap.fill("#code", "NM1002"); await ap.press("#code", "Enter")
-        await ap.fill("#bBatch", "SB-01"); await ap.fill("#bExp", "2026-12-20"); await ap.fill("#bRack", "25"); await ap.fill("#qty", "60"); await ap.click("#add")
+        await ap.click("[data-bn='RK-1212']")
+        check("Mini Store: tapping today's batch fills batch, MFD and EXP",
+              await ap.input_value("#bBatch") == "RK-1212" and await ap.input_value("#bMfd") == "2026-12-12" and await ap.input_value("#bExp") == "2026-12-26")
+        await ap.fill("#bRack", "25"); await ap.fill("#qty", "60"); await ap.click("#add")
         await ap.click("#save"); await ap.click("#save"); await ap.wait_for_selector("#lastEntry .entry")
         card = await ap.inner_text("#lastEntry .entry")
         check("Admin makes a Mini Store bill (MS…)", bool(re.search(r"MS\d{6}-", card)) and "Synced" in card, card[:100])

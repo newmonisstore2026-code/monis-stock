@@ -58,6 +58,7 @@ async def main():
         await pg.click("#niSave"); await pg.click("#niSave"); await pg.wait_for_selector("#niDone .label svg")
         await pg.click("text=Record production now")
         await pg.fill("#code", "4791234567890"); await pg.press("#code", "Enter")
+        await pg.fill("#bBatch", "KB-1"); await pg.fill("#bExp", "2099-12-31")
         await pg.fill("#qty", "40"); await pg.click("#add")
         await pg.click("#save"); await pg.click("#save"); await pg.wait_for_selector("#lastEntry .entry")
         st_ = await pg.inner_text("#lastEntry .st")
