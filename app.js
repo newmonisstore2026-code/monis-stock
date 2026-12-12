@@ -38,14 +38,14 @@ const LOC = {
 };
 const MOVES = {
   PRODUCTION: { title: ["Production intake", "නිෂ්පාදන ඇතුළත් කිරීම"], from: "BAKERY", to: "PRODUCTION",
-                qty: ["Finished pieces received", "ලැබුණු නිමි කෑලි ගණන"], roles: ["STOREKEEPER"] },
+                qty: ["Finished pieces received", "ලැබුණු නිමි කෑලි ගණන"], roles: ["STOREKEEPER", "ADMIN"] },
   TRANSFER:   { title: ["Send to Mini Store", "කුඩා ගබඩාවට යැවීම"], from: "PRODUCTION", to: "MINI",
-                qty: ["Quantity sent", "යවන ප්‍රමාණය"], roles: ["STOREKEEPER"] },
+                qty: ["Quantity sent", "යවන ප්‍රමාණය"], roles: ["STOREKEEPER", "ADMIN"] },
   COLLECTION: { title: ["Collect for Shop", "සාප්පුවට ලබා ගැනීම"], from: "MINI", to: "SHOP",
-                qty: ["Quantity physically collected", "ගණන් කර ගත් සැබෑ ප්‍රමාණය"], roles: ["MANAGER"], note: true },
+                qty: ["Quantity physically collected", "ගණන් කර ගත් සැබෑ ප්‍රමාණය"], roles: ["MANAGER", "ADMIN"], note: true },
   DISPATCH:   { title: ["Send directly to Shop", "කෙලින්ම සාප්පුවට යැවීම"], from: "PRODUCTION", to: "TRANSIT",
-                qty: ["Quantity sent", "යවන ප්‍රමාණය"], roles: ["STOREKEEPER", "MANAGER"] },
-  RECEIPT:    { title: ["Receive delivery (Shop / Branch)", "භාණ්ඩ භාරගැනීම (සාප්පුව / ශාඛාව)"], from: "TRANSIT", to: "SHOP", roles: ["MANAGER", "CASHIER"] },
+                qty: ["Quantity sent", "යවන ප්‍රමාණය"], roles: ["STOREKEEPER", "MANAGER", "ADMIN"] },
+  RECEIPT:    { title: ["Receive delivery (Shop / Branch)", "භාණ්ඩ භාරගැනීම (සාප්පුව / ශාඛාව)"], from: "TRANSIT", to: "SHOP", roles: ["MANAGER", "CASHIER", "ADMIN"] },
   BRANCH:     { title: ["Send to Branch (bill)", "ශාඛාවට යැවීම (බිල්පත)"], from: "PRODUCTION", to: "TRANSIT", roles: ["STOREKEEPER"] },
   ADJUST:     { title: ["Admin adjustment", "පරිපාලක සංශෝධනය"], from: "TRANSIT", to: "PRODUCTION", roles: [] },
 };
@@ -75,7 +75,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
-const APP_VERSION = "2.5.0";
+const APP_VERSION = "2.6.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -360,9 +360,9 @@ function route() {
   onDataChanged = () => { renderNet(); };
   if (navigator.onLine) setTimeout(syncAll, 0); // fresh balances from the server whenever a screen opens
   if (a === "move" && MOVES[b] && !["RECEIPT", "ADJUST", "BRANCH"].includes(b)) return viewMove(b);
-  if (a === "branchbill" && ["STOREKEEPER", "MANAGER"].includes(u.role)) return viewBranchBill();
+  if (a === "branchbill" && ["STOREKEEPER", "MANAGER", "ADMIN"].includes(u.role)) return viewBranchBill();
   if (a === "branches" && ["STOREKEEPER", "ADMIN"].includes(u.role)) return viewBranches();
-  if (a === "receive" && ["MANAGER", "CASHIER"].includes(u.role)) return viewReceive();
+  if (a === "receive" && ["MANAGER", "CASHIER", "ADMIN"].includes(u.role)) return viewReceive();
   if (a === "labels" && ["STOREKEEPER", "ADMIN"].includes(u.role)) return viewLabels();
   if (a === "entries") return viewEntries();
   if (a === "additem" && (u.role === "STOREKEEPER" || u.role === "ADMIN")) return viewAddItem();
@@ -398,6 +398,9 @@ function viewHome() {
   if (u.role === "MANAGER") actions.push(["#move-COLLECTION", MOVES.COLLECTION.title], ["#move-DISPATCH", MOVES.DISPATCH.title],
                                          ["#branchbill", ["Send from Shop to Branch (bill)", "සාප්පුවෙන් ශාඛාවට යැවීම (බිල්පත)"]], ["#receive", MOVES.RECEIPT.title]);
   if (u.role === "CASHIER") actions.push(["#receive", MOVES.RECEIPT.title]);
+  if (u.role === "ADMIN") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#move-TRANSFER", MOVES.TRANSFER.title],
+                                       ["#branchbill", MOVES.BRANCH.title], ["#move-DISPATCH", MOVES.DISPATCH.title], ["#move-COLLECTION", MOVES.COLLECTION.title],
+                                       ["#receive", MOVES.RECEIPT.title], ["#additem", ["Add new item", "අලුත් භාණ්ඩයක් එක් කරන්න"]]);
   if (u.role === "ADMIN") actions.push(["#admin-bills", ["Bills dashboard", "බිල්පත් පුවරුව"]], ["#branches", ["Branches & presets", "ශාඛා සහ ලැයිස්තු"]], ["#admin-report", ["Reports", "වාර්තා"]], ["#admin-staff", ["Staff sign-ins", "කාර්ය මණ්ඩලය"]],
                                        ["#admin-products", ["Products & barcodes", "භාණ්ඩ සහ බාර්කෝඩ්"]], ["#labels", ["Barcode labels (A4)", "බාර්කෝඩ් ලේබල (A4)"]]);
   const draw = () => {
@@ -850,7 +853,7 @@ function printBranchBill(n, total, el) {
 
 // ================================================================ Branch bill: Production Store / Mini Store (Storekeeper) or Shop (Manager) -> Branch
 function viewBranchBill() {
-  const srcs = me().role === "MANAGER" ? ["SHOP"] : ["PRODUCTION", "MINI"];
+  const srcs = me().role === "MANAGER" ? ["SHOP"] : me().role === "ADMIN" ? ["PRODUCTION", "MINI", "SHOP"] : ["PRODUCTION", "MINI"];
   const brs = branches(false), presets = ((S.boot && S.boot.presets) || []).filter((p) => p.active);
   const back = `<a href="#home"><button class="secondary">← Back / ආපසු</button></a>`;
   if (!brs.length) { $app.innerHTML = `${back}<div class="card"><p>No branches yet. / තවම ශාඛා නැත.</p><a href="#branches"><button class="block">Add a branch / ශාඛාවක් එක් කරන්න</button></a></div>`; return; }
@@ -1285,7 +1288,14 @@ async function adminStaff() {
   const pane = document.getElementById("pane");
   const draw = (list) => {
     pane.innerHTML = `<h1>Staff sign-ins<span class="si">කාර්ය මණ්ඩලය</span></h1>
-      <p class="small muted">New staff create their own sign-in on their phone ("New staff member?"). Then give them a role here.</p>
+      <div class="card"><h2 style="margin-top:0">Create a staff sign-in<span class="si">අලුත් සේවකයෙක් එක් කරන්න</span></h2><form id="ns">
+        <label>Full name / සම්පූර්ණ නම *</label><input name="n" required maxlength="80">
+        <label>Username / පරිශීලක නාමය *</label><input name="u" required autocomplete="off" autocapitalize="none" pattern="[A-Za-z0-9._\\-]{3,30}" title="3-30 letters or numbers, no spaces">
+        <label>Password / මුරපදය * (6+)</label><input name="p" required minlength="6" autocomplete="new-password">
+        <label>Role / භූමිකාව *</label><select name="r">${["STOREKEEPER", "MANAGER", "CASHIER", "ADMIN"].map((k) => `<option value="${k}">${ROLE[k][0]} – ${ROLE[k][1]}</option>`).join("")}</select>
+        <button class="block" id="nsBtn">Create / සාදන්න</button></form>
+        <p class="small muted">Give the staff member their username and password. They can sign in on any phone.</p></div>
+      <p class="small muted">Staff can also create their own sign-in on their phone ("New staff member?"). Then give them a role here.</p>
       ${list.map((u) => `<div class="card" data-uid="${esc(u.user_id)}">
         <b>${esc(u.full_name)}</b> <span class="muted">@${esc(u.username)}</span>
         ${u.role === "PENDING" ? `<span class="st review">NEW – needs a role</span>` : ""} ${u.active ? "" : `<span class="st cancelled">switched off</span>`}
@@ -1293,6 +1303,22 @@ async function adminStaff() {
           <button class="secondary" data-f="active" data-v="${u.active ? 0 : 1}">${u.active ? "Switch off" : "Switch on"}</button></div>
         <div class="row"><input type="password" placeholder="New password (6+)" data-f="pw"><button class="secondary" data-f="setpw">Set</button></div></div>`).join("")}`;
     const upd = async (uid, p, msg) => { try { draw(await rpc("admin_update_staff", { user_id: uid, ...p })); toast(msg, "ok"); } catch (e) { toast(e.message, "bad"); } };
+    const f = document.getElementById("ns");
+    f.onsubmit = async (ev) => {
+      ev.preventDefault(); const btn = document.getElementById("nsBtn"); btn.disabled = true; btn.textContent = "Creating…";
+      const uname = f.u.value.trim().toLowerCase(), role = f.r.value;
+      try {
+        if (list.some((x) => x.username === uname)) throw new Error("That username is already taken");
+        // make the sign-in without signing the Admin out (the new person's session is not kept)
+        const { res, data } = await http("/auth/v1/signup", { method: "POST",
+          body: JSON.stringify({ email: usernameToEmail(uname), password: f.p.value, data: { username: uname, full_name: f.n.value.trim() } }) });
+        if (!res.ok) throw new Error(authMsg(data));
+        const uid = (data.user && data.user.id) || data.id;
+        if (!uid) throw new Error("Sign-in was not created – please try again");
+        draw(await rpc("admin_update_staff", { user_id: uid, role }));
+        toast(`${uname} created as ${ROLE[role][0]} ✓`, "ok", 6000);
+      } catch (e) { toast(e.message, "bad", 7000); btn.disabled = false; btn.textContent = "Create / සාදන්න"; }
+    };
     pane.querySelectorAll("[data-uid]").forEach((c) => {
       const uid = c.dataset.uid;
       c.querySelector('[data-f="role"]').onchange = (e) => upd(uid, { role: e.target.value }, "Role saved");

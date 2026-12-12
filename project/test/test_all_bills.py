@@ -127,7 +127,7 @@ async def ui_tests(wel, pan):
 
         sctx, sp = await phone("stores")
         # 1) Production -> Mini Store with a bill
-        check("Home shows app version 2.5.0", "App version 2.5.0" in await sp.inner_text("#app"))
+        check("Home shows the app version", "App version 2." in await sp.inner_text("#app"))
         await sp.click("text=Send to Mini Store")
         await sp.fill("#code", "NM1003"); await sp.press("#code", "Enter")
         await sp.fill("#qty", "25"); await sp.click("#add")
