@@ -32,13 +32,26 @@ def db_tests(adm, st, mgr, cas):
     for bc in ("NM1001", "NM1002", "NM1003"):
         mv(st, "PRODUCTION", [{"barcode": bc, "qty": 200}])
 
-    ok, r = mv(st, "TRANSFER", [{"barcode": "NM1001", "qty": 50}, {"barcode": "NM1002", "qty": 40}], bill_no="MS261212-AAAA")
+    pid = {p["barcode"]: p["id"] for p in call(st, "app_bootstrap")[1]["products"]}
+    bt = [{"product_id": pid["NM1001"], "batch_no": "fb-1212", "mfd": "2026-12-12", "exp": "2026-12-15", "rack_size": 50},
+          {"product_id": pid["NM1002"], "batch_no": "SB-1212", "mfd": "2026-12-12", "exp": "2026-12-14", "rack_size": 25}]
+    ok, r = mv(st, "TRANSFER", [{"barcode": "NM1001", "qty": 50}, {"barcode": "NM1002", "qty": 40}], bill_no="MS261212-ZZZZ", batches=bt[:1])
+    check("Mini Store bill refused when an item has no batch details", not ok and "every item" in r, r)
+    bad = [dict(bt[0], exp="2026-12-01"), bt[1]]
+    ok, r = mv(st, "TRANSFER", [{"barcode": "NM1001", "qty": 50}, {"barcode": "NM1002", "qty": 40}], bill_no="MS261212-ZZZZ", batches=bad)
+    check("Expiry before manufacture date refused", not ok and "before the manufacture" in r, r)
+    ok, r = mv(st, "TRANSFER", [{"barcode": "NM1001", "qty": 50}, {"barcode": "NM1002", "qty": 40}], bill_no="MS261212-AAAA", batches=bt)
     check("Production → Mini Store saves bill MS… and moves stock at once",
           ok and r["status"] == "POSTED" and r["movement"]["bill_no"] == "MS261212-AAAA" and r["movement"]["dest"] == "MINI"
           and stock("MINI", "NM1001") == 50 and stock("PRODUCTION", "NM1001") == 150, r if not ok else "")
-    ok, r = mv(st, "TRANSFER", [{"barcode": "NM1001", "qty": 1}], bill_no="MS261212-AAAA")
+    it = {i["barcode"]: i for i in r["movement"]["items"]} if ok else {}
+    check("Bill keeps batch no, MFD, EXP and rack size for each item",
+          ok and it["NM1001"]["batch_no"] == "FB-1212" and it["NM1001"]["exp"] == "2026-12-15" and it["NM1002"]["rack_size"] == 25, it)
+    rs = {p["barcode"]: p["rack_size"] for p in call(st, "app_bootstrap")[1]["products"]}
+    check("App remembers rack size per item (50 / 25)", rs["NM1001"] == 50 and rs["NM1002"] == 25, rs)
+    ok, r = mv(st, "TRANSFER", [{"barcode": "NM1001", "qty": 1}], bill_no="MS261212-AAAA", batches=bt[:1])
     check("Same Mini Store bill number cannot be used twice", not ok and "already used" in r, r)
-    ok, r = mv(st, "TRANSFER", [{"barcode": "NM1001", "qty": 1}], bill_no="XX1")
+    ok, r = mv(st, "TRANSFER", [{"barcode": "NM1001", "qty": 1}], bill_no="XX1", batches=bt[:1])
     check("Bad bill number refused", not ok, r)
     ok, r = mv(st, "TRANSFER", [{"barcode": "NM1001", "qty": 1}])
     check("Old phones without a bill number still work", ok and r["status"] == "POSTED" and r["movement"]["bill_no"] is None)
@@ -114,17 +127,37 @@ async def ui_tests(wel, pan):
 
         sctx, sp = await phone("stores")
         # 1) Production -> Mini Store with a bill
+        check("Home shows app version 2.5.0", "App version 2.5.0" in await sp.inner_text("#app"))
         await sp.click("text=Send to Mini Store")
         await sp.fill("#code", "NM1003"); await sp.press("#code", "Enter")
         await sp.fill("#qty", "25"); await sp.click("#add")
+        check("Batch number is required", "batch number" in await sp.inner_text("#qerr"))
+        await sp.fill("#bBatch", "lt-1212"); await sp.fill("#bExp", "2026-12-19"); await sp.fill("#bRack", "10"); await sp.click("#add")
+        await sp.fill("#code", "NM1001"); await sp.press("#code", "Enter")
+        check("Rack size already filled in from last time (50)", await sp.input_value("#bRack") == "50")
+        await sp.fill("#bBatch", "FB-1212B"); await sp.fill("#bExp", "2026-12-11"); await sp.fill("#qty", "120"); await sp.click("#add")
+        check("Expiry before MFD refused on the phone", "before" in await sp.inner_text("#qerr"))
+        await sp.fill("#bExp", "2026-12-15"); await sp.click("#add")
+        ln = await sp.inner_text("#lines")
+        check("Line shows racks: 120 at 50 = 50 + 50 + 20", "50 + 50 + 20" in ln and "10 + 10 + 5" in ln, ln)
         await sp.click("#save"); await sp.click("#save"); await sp.wait_for_selector("#lastEntry .entry")
         card = await sp.inner_text("#lastEntry .entry")
         m = re.search(r"MS\d{6}-[A-Z0-9]{4}", card)
         check("Mini Store send: bill MS… made and synced", bool(m) and "Synced" in card, card[:120])
         await sp.click("#lastEntry [data-act=print]")
         pa = await sp.inner_text("#printArea")
-        check("Mini Store bill prints with title, barcode, items, signatures",
-              m and m.group(0) in pa and "MINI STORE TRANSFER BILL" in pa and "Sent by" in pa and await sp.locator("#printArea .dn-bill svg rect").count() > 20)
+        check("Mini Store bill prints with title, barcode, batch, dates, signatures",
+              m and m.group(0) in pa and "MINI STORE TRANSFER BILL" in pa and "Sent by" in pa and "LT-1212" in pa and "2026-12-19" in pa
+              and await sp.locator("#printArea .dn-bill svg rect").count() > 20)
+        toks = await sp.locator("#printArea .tk").all_inner_texts()
+        check("6 rack tokens printed (3 + 3) and quantities add up to the bill",
+              len(toks) == 6 and sum(int(re.search(r"(\d+) pcs", t).group(1)) for t in toks) == 145 and sum("3 of 3" in t for t in toks) == 2, [t.replace("\n", " | ")[:90] for t in toks[:2]])
+        await sp.emulate_media(media="print")
+        box = await sp.evaluate("""() => { document.body.classList.add('print-note'); const t = document.querySelector('#printArea .tk');
+            const r = t.getBoundingClientRect(); const ts = [...document.querySelectorAll('#printArea .tk')].map(x => x.getBoundingClientRect());
+            return {w: r.width, h: r.height, gap: ts[1].left - ts[0].right, cols: new Set(ts.map(x => Math.round(x.left))).size}; }""")
+        check("Tokens are 2 × 2 inches, 1 cm apart, 3 columns", abs(box["w"] - 192) < 2 and abs(box["h"] - 192) < 2 and abs(box["gap"] - 37.8) < 2 and box["cols"] == 3, box)
+        await sp.emulate_media(media="screen")
         await sp.screenshot(path=f"{HERE}/screens/20_mini_store_bill_saved.png", full_page=True)
         await pdf(sp, "Sample-Mini-Store-bill.pdf")
         check("Mini Store now has 25 of item 3", stock("MINI", "NM1003") == 25)

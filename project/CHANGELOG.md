@@ -5,6 +5,7 @@ Database: Supabase project `new-monis` (hmlrniqcccrjemltrkgy). All times Asia/Co
 
 | Version | Date (LK) | What changed | Database script |
 |---|---|---|---|
+| v2.5.0 | 2026-12-12 | A bill with a barcode for every send: Production Store → Mini Store bill (MS…) with batch no, MFD, EXP and rack size per item, printed with 2 × 2 in rack tokens (3 columns, 1 cm gap, 12 per A4; one token per rack, adding up to the bill); Storekeeper sends Mini Store → Branch and Manager sends Shop → Branch (branch bill BR…, branch scans to confirm); "return missing" goes back to where it was sent from; Bills dashboard shows From → To and Mini Store bills; app version shown on home screen. Branches Welipenna (BR10) and Panadura (BR11) added | update_6_all_bills.sql |
 | v2.4.0 | 2026-12-01 | Branches + presets (item lists); Storekeeper sends Production Store → Branch with an auto-numbered bill (BR…), barcode, driver, vehicle, signed-in person; Manager/Cashier scans and confirms; Admin bills dashboard (tap a bill to see items, who confirmed, user ID, time; print/PDF); branch balance columns | update_5_branches.sql |
 | v2.3.0 | 2026-12-01 | A4 barcode label sheets: 2.5 in × 1 in labels, 2 columns, 1 cm gap, 18 per page, print / Save as PDF (Storekeeper, Admin) | none |
 | v2.2.0 | 2026-12-01 | Production Store → Shop direct with delivery note (DN…), Shop confirms by scanning, differences to Admin (return / write off), Cashier role, automatic app update on phones | update_3_direct_to_shop.sql |

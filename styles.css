@@ -135,3 +135,17 @@ a{color:inherit;text-decoration:none}
 .dn-sign3 td{width:33.3%}
 
 @media print{html,body{background:#fff!important}}
+
+/* ---- v2.5: Mini Store rack tokens 2in x 2in, 3 columns, 1 cm gap, 12 per A4 ---- */
+.batchbox{background:var(--bg);border-radius:10px;padding:4px 10px 10px;margin:8px 0}
+.dn-batch td,.dn-batch th{font-size:10.5pt;padding:4px 5px}
+.tk-sheet{display:grid;grid-template-columns:repeat(3,50.8mm);grid-auto-rows:50.8mm;column-gap:10mm;row-gap:10mm;justify-content:center;
+  break-before:page;page-break-before:always;padding-top:2mm}
+.tk{width:50.8mm;height:50.8mm;box-sizing:border-box;border:0.3mm solid #000;border-radius:3mm;padding:1.6mm 2mm;display:flex;flex-direction:column;
+  color:#000;background:#fff;font:6.6pt/1.12 system-ui,"Noto Sans Sinhala",sans-serif;overflow:hidden;break-inside:avoid}
+.tk-co{font-weight:800;font-size:6.5pt;text-align:center;border-bottom:0.25mm solid #000;padding-bottom:.5mm}
+.tk-si{font-weight:800;font-size:9pt;text-align:center;margin-top:.5mm;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tk-en{text-align:center;font-size:7pt;margin-bottom:.3mm;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tk table{width:100%;border-collapse:collapse;margin:0}.tk td{border:0;padding:.05mm 0;font-size:6.6pt;vertical-align:top;background:none}
+.tk td:last-child{text-align:right;font-weight:800;white-space:nowrap}
+.tk-sg{font-size:6.3pt;margin-top:.5mm}.tk-bc{margin-top:auto;text-align:center;font-weight:800;font-size:6.3pt}.tk-bc svg{width:100%;height:6.5mm;display:block}

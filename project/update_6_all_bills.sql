@@ -5,8 +5,52 @@
 --     branch scans the barcode and confirms (same as Production Store -> Branch)
 --   * Differences "returned" go back to the place the bill was sent from
 --   * Bills dashboard also lists Mini Store bills
+--   * Mini Store bill: batch no, MFD, EXP, rack size per item -> 2 x 2 in rack tokens
 -- Safe to run again. Does not delete data.
 -- =====================================================================
+
+alter table nm.products add column if not exists rack_size int;
+create table if not exists nm.movement_batches (
+  movement_id bigint not null references nm.movements(id) on delete cascade,
+  product_id  bigint not null references nm.products(id),
+  batch_no    text   not null,
+  mfd         date   not null,
+  exp         date   not null,
+  rack_size   int    not null check (rack_size between 1 and 100000),
+  primary key (movement_id, product_id)
+);
+revoke all on all tables in schema nm from public;
+
+-- p_batches: [{product_id, batch_no, mfd, exp, rack_size}] - exactly one for every item on the bill
+create or replace function nm.parse_batches(p_batches jsonb, p_lines jsonb) returns jsonb
+language plpgsql stable security definer set search_path = nm, public as $$
+declare e jsonb; out jsonb := '[]'::jsonb; seen jsonb := '{}'::jsonb; v_pid text; v_bn text; v_m date; v_x date; v_r int; nm_en text;
+begin
+  if jsonb_typeof(p_batches) is distinct from 'array' then
+    raise exception 'BAD_REQUEST: Batch number, dates and rack size are needed for every item';
+  end if;
+  for e in select * from jsonb_array_elements(p_batches) loop
+    v_pid := e->>'product_id';
+    if v_pid is null or not (p_lines ? v_pid) then raise exception 'BAD_REQUEST: Batch details for an item that is not on the bill'; end if;
+    if seen ? v_pid then raise exception 'BAD_REQUEST: An item is on the bill twice'; end if;
+    seen := seen || jsonb_build_object(v_pid, true);
+    select name_en into nm_en from nm.products where id = v_pid::bigint;
+    v_bn := upper(left(trim(coalesce(e->>'batch_no', '')), 40));
+    if v_bn = '' then raise exception 'BAD_REQUEST: Write the batch number for %', nm_en; end if;
+    begin v_m := (e->>'mfd')::date; v_x := (e->>'exp')::date;
+    exception when others then raise exception 'BAD_REQUEST: Dates for % are not valid', nm_en; end;
+    if v_m is null or v_x is null then raise exception 'BAD_REQUEST: Write the manufacture and expiry dates for %', nm_en; end if;
+    if v_x < v_m then raise exception 'BAD_REQUEST: Expiry date for % is before the manufacture date', nm_en; end if;
+    if coalesce(e->>'rack_size', '') !~ '^\s*\d{1,6}\s*$' or (e->>'rack_size')::int < 1 then
+      raise exception 'BAD_REQUEST: Write how many % go on one rack', nm_en; end if;
+    v_r := (e->>'rack_size')::int;
+    out := out || jsonb_build_array(jsonb_build_object('product_id', v_pid, 'batch_no', v_bn, 'mfd', v_m, 'exp', v_x, 'rack_size', v_r));
+  end loop;
+  if (select count(*) from jsonb_object_keys(p_lines)) <> jsonb_array_length(out) then
+    raise exception 'BAD_REQUEST: Batch number, dates and rack size are needed for every item';
+  end if;
+  return out;
+end $$;
 
 create or replace function nm.movement_json(p_id bigint) returns jsonb
 language sql stable security definer set search_path = nm, public as $$
@@ -43,8 +87,10 @@ language sql stable security definer set search_path = nm, public as $$
         where di.movement_id = m.dispatch_id), '[]'::jsonb)
       else coalesce((
         select jsonb_agg(jsonb_build_object('product_id', p.id, 'barcode', p.barcode,
-                         'name_en', p.name_en, 'name_si', p.name_si, 'qty', mi.qty) order by p.sort_order, p.id)
+                         'name_en', p.name_en, 'name_si', p.name_si, 'qty', mi.qty,
+                         'batch_no', mb.batch_no, 'mfd', mb.mfd, 'exp', mb.exp, 'rack_size', mb.rack_size) order by p.sort_order, p.id)
         from nm.movement_items mi join nm.products p on p.id = mi.product_id
+        left join nm.movement_batches mb on mb.movement_id = mi.movement_id and mb.product_id = mi.product_id
         where mi.movement_id = m.id), '[]'::jsonb) end)
   from nm.movements m
   join nm.staff st on st.user_id = m.user_id
@@ -53,6 +99,43 @@ language sql stable security definer set search_path = nm, public as $$
   left join nm.locations ld on ld.id = m.destination_location_id
   where m.id = p_id
 $$;
+
+create or replace function public.app_bootstrap(p jsonb default '{}'::jsonb) returns jsonb
+language plpgsql security definer set search_path = nm, public as $$
+declare s nm.staff := nm.me(); res jsonb;
+begin
+  res := jsonb_build_object(
+    'me', jsonb_build_object('user_id', s.user_id, 'username', s.username,
+                             'full_name', s.full_name, 'role', s.role),
+    'server_time_lk', nm.lk(now()), 'timezone', 'Asia/Colombo');
+  if s.role = 'PENDING' then
+    return res;
+  end if;
+  return res || jsonb_build_object(
+    'locations', (select jsonb_agg(to_jsonb(l) order by l.sort_order) from nm.locations l),
+    'products',  (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'barcode', barcode,
+                     'name_en', name_en, 'name_si', name_si, 'sort_order', sort_order, 'active', active, 'rack_size', rack_size)
+                     order by sort_order, id), '[]'::jsonb)
+                  from nm.products where active or s.role = 'ADMIN'),
+    'balances',  nm.balances(),
+    'branches',  (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'code', code, 'name_en', name_en,
+                     'name_si', name_si, 'active', active) order by sort_order, id), '[]'::jsonb)
+                  from nm.locations where kind = 'BRANCH' and (active or s.role in ('ADMIN','STOREKEEPER'))),
+    'presets',   case when s.role in ('ADMIN','STOREKEEPER') then (
+                   select coalesce(jsonb_agg(jsonb_build_object('id', pr.id, 'name', pr.name, 'active', pr.active,
+                       'created_by_name', pr.created_by_name,
+                       'product_ids', coalesce((select jsonb_agg(pi.product_id order by pi.sort, pi.product_id)
+                                                from nm.preset_items pi where pi.preset_id = pr.id), '[]'::jsonb))
+                       order by pr.name), '[]'::jsonb) from nm.presets pr) else '[]'::jsonb end,
+    'review_count', (select count(*) from nm.movements
+                      where (status = 'REVIEW' or dispatch_state = 'DIFFERENCE')
+                        and (s.role = 'ADMIN' or user_id = s.user_id)),
+    'open_dispatches', case when s.role in ('MANAGER','CASHIER','ADMIN') then coalesce((
+        select jsonb_agg(nm.movement_json(x.id) order by x.saved_at desc)
+        from (select id, saved_at from nm.movements
+               where type = 'DISPATCH' and dispatch_state = 'IN_TRANSIT' and status <> 'CANCELLED'
+               order by saved_at desc limit 100) x), '[]'::jsonb) else '[]'::jsonb end);
+end $$;
 
 create or replace function public.post_movement(p jsonb) returns jsonb
 language plpgsql security definer set search_path = nm, public as $$
@@ -82,6 +165,7 @@ declare
   v_pre   text := left(trim(coalesce(p->>'preset_name', '')), 80);
   br      nm.locations;
   v_src   text := upper(trim(coalesce(nullif(p->>'source', ''), 'PRODUCTION')));
+  v_bat   jsonb;
 begin
   if v_type = 'PRODUCTION' then
     perform nm.need_role(array['STOREKEEPER']); v_from := null; v_to := 1;
@@ -191,6 +275,10 @@ begin
 
   -- ------------------------------------------------ all other movements
   v_lines := nm.parse_lines(p->'items');
+  -- Production Store -> Mini Store bill: batch no, MFD, EXP and rack size for every item (for the rack tokens)
+  if v_type = 'TRANSFER' and v_bill <> '' then
+    v_bat := nm.parse_batches(p->'batches', v_lines);
+  end if;
   if v_type in ('DISPATCH','TRANSFER') and v_bill <> '' and exists (select 1 from nm.movements where bill_no = v_bill) then
     raise exception 'CONFLICT: Bill number % is already used', v_bill;
   end if;
@@ -220,6 +308,14 @@ begin
 
   insert into nm.movement_items (movement_id, product_id, qty)
   select v_mid, k3::bigint, (v_lines->>k3)::int from jsonb_object_keys(v_lines) k3;
+  if v_bat is not null then
+    insert into nm.movement_batches (movement_id, product_id, batch_no, mfd, exp, rack_size)
+    select v_mid, (b->>'product_id')::bigint, b->>'batch_no', (b->>'mfd')::date, (b->>'exp')::date, (b->>'rack_size')::int
+      from jsonb_array_elements(v_bat) b;
+    -- remember the rack size for next time
+    update nm.products pr set rack_size = (b->>'rack_size')::int
+      from jsonb_array_elements(v_bat) b where pr.id = (b->>'product_id')::bigint;
+  end if;
 
   if jsonb_array_length(v_short) = 0 then
     perform nm.apply_lines(v_from, v_to, v_lines);
@@ -299,7 +395,7 @@ end $$;
 do $$
 declare f text;
 begin
-  foreach f in array array['post_movement(jsonb)', 'resolve_difference(jsonb)', 'list_bills(jsonb)'] loop
+  foreach f in array array['post_movement(jsonb)', 'resolve_difference(jsonb)', 'list_bills(jsonb)', 'app_bootstrap(jsonb)'] loop
     execute format('revoke all on function public.%s from public', f);
     execute format('revoke all on function public.%s from anon', f);
     execute format('grant execute on function public.%s to authenticated', f);

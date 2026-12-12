@@ -75,6 +75,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
+const APP_VERSION = "2.5.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -207,7 +208,9 @@ async function syncEntry(e) {
     r = await rpc("post_movement", { request_id: e.rid, type: e.type, note: e.note, saved_at: e.saved_at,
       offline: !!e.offline, bill_no: e.bill_no, received_by: e.received_by,
       destination: e.type === "DISPATCH" ? e.destination || "SHOP" : undefined, source: e.type === "DISPATCH" ? e.source || "PRODUCTION" : undefined, driver: e.driver, vehicle: e.vehicle, preset_name: e.preset_name,
-      items: e.items.map((i) => ({ product_id: i.product_id, qty: i.qty })) });
+      items: e.items.map((i) => ({ product_id: i.product_id, qty: i.qty })),
+      batches: e.type === "TRANSFER" && e.items.some((i) => i.batch_no)
+        ? e.items.map((i) => ({ product_id: i.product_id, batch_no: i.batch_no, mfd: i.mfd, exp: i.exp, rack_size: i.rack_size })) : undefined });
   } catch (err) {
     if (err.network) { e.offline = true; e.message = "Waiting for internet"; return "net"; }
     if (err.auth) { S.needSignIn = true; e.message = "Sign in again to sync"; return "auth"; }
@@ -405,7 +408,8 @@ function viewHome() {
       <div class="card"><div class="row"><h2 style="margin:0">Stock balances<span class="si">තොග ශේෂ</span></h2>
         <button class="secondary" id="refresh" style="flex:0 0 auto">↻</button></div>${balancesTable()}</div>
       <a href="#entries"><button class="bigbtn secondary">${bi(["My entries", "මගේ සටහන්"])}
-        ${pendingCount() ? `<span class="badge" style="background:#d89b1d">${pendingCount()}</span>` : ""}${att ? `<span class="badge">${att}</span>` : ""}</button></a>`;
+        ${pendingCount() ? `<span class="badge" style="background:#d89b1d">${pendingCount()}</span>` : ""}${att ? `<span class="badge">${att}</span>` : ""}</button></a>
+      <p class="small muted" style="text-align:center">App version ${APP_VERSION} · updates itself / ස්වයංක්‍රීයව යාවත්කාලීන වේ</p>`;
     document.getElementById("refresh").onclick = async () => {
       try { await refreshBoot(); draw(); toast("Updated", "ok", 1200); } catch (e) { toast(e.network ? "Offline – showing saved balances" : e.message, "bad"); }
     };
@@ -527,13 +531,18 @@ function viewMove(type) {
     f.innerHTML = `<div class="card found">
       <div style="font-size:22px">${pname(p)}</div><div class="small muted">Barcode ${esc(p.barcode)}</div>
       ${av === null ? "" : `<p>Available at ${esc(LOC[M.from][0])}: <b id="avail" data-pid="${p.id}">${av}</b> <span class="small muted">(තිබෙන)</span></p>`}
+      ${type === "TRANSFER" ? `<div class="batchbox">
+        <label>Batch No / කාණ්ඩ අංකය *</label><input id="bBatch" maxlength="40" autocomplete="off" autocapitalize="characters">
+        <div class="row"><div><label>MFD / නිෂ්පාදිත දිනය *</label><input id="bMfd" type="date" value="${todayLk()}"></div>
+          <div><label>EXP / කල් ඉකුත් දිනය *</label><input id="bExp" type="date"></div></div>
+        <label>How many on one rack / රාක්කයකට කීයද *</label><input id="bRack" type="number" inputmode="numeric" min="1" value="${esc(rackSize(p))}"></div>` : ""}
       <label>${bi(M.qty)}</label>
       <div class="qty"><button class="secondary" id="minus">−</button>
         <input id="qty" type="number" inputmode="numeric" min="1" step="1" pattern="[0-9]*">
         <button class="secondary" id="plus">+</button></div>
       <p id="qerr" class="err"></p>
       <button class="block" id="add">Add / එක් කරන්න</button></div>`;
-    const q = document.getElementById("qty"); q.focus();
+    const q = document.getElementById("qty"); (document.getElementById("bBatch") || q).focus();
     document.getElementById("minus").onclick = () => (q.value = Math.max(1, (+q.value || 1) - 1));
     document.getElementById("plus").onclick = () => (q.value = (+q.value || 0) + 1);
     const add = () => {
@@ -541,7 +550,18 @@ function viewMove(type) {
       if (!Number.isInteger(n) || n < 1 || n > 100000) { qe.textContent = "Enter a whole number, 1 or more"; return; }
       const avNow = available(p.id);
       if (avNow !== null && n > avNow) { qe.textContent = `Only ${avNow} available – you cannot take more / ${avNow} ක් පමණි`; return; }
-      st.lines.push({ product: p, qty: n }); f.innerHTML = ""; drawLines(); drawSrc();
+      let bt = null;
+      if (type === "TRANSFER") {
+        bt = { batch_no: document.getElementById("bBatch").value.trim().toUpperCase(), mfd: document.getElementById("bMfd").value,
+               exp: document.getElementById("bExp").value, rack_size: Number(document.getElementById("bRack").value) };
+        if (st.lines.some((l) => l.product.id === p.id)) { qe.textContent = "This item is already on the bill – remove it (✕) to change it."; return; }
+        if (!bt.batch_no) { qe.textContent = "Write the batch number / කාණ්ඩ අංකය ලියන්න"; return; }
+        if (!bt.mfd || !bt.exp) { qe.textContent = "Choose the manufacture and expiry dates / දින තෝරන්න"; return; }
+        if (bt.exp < bt.mfd) { qe.textContent = "Expiry date is before the manufacture date"; return; }
+        if (!Number.isInteger(bt.rack_size) || bt.rack_size < 1) { qe.textContent = "Write how many go on one rack / රාක්කයකට කීයද ලියන්න"; return; }
+        rememberRack(p.id, bt.rack_size);
+      }
+      st.lines.push({ product: p, qty: n, ...(bt || {}) }); f.innerHTML = ""; drawLines(); drawSrc();
       toast(`${p.name_en}: ${n} added`, "ok", 1200);
     };
     document.getElementById("add").onclick = add;
@@ -552,7 +572,7 @@ function viewMove(type) {
   function drawLines() {
     st.confirming = false; document.getElementById("confirm").innerHTML = "";
     const el = document.getElementById("lines");
-    el.innerHTML = st.lines.length ? st.lines.map((l, i) => `<div class="line"><div>${pname(l.product)}</div>
+    el.innerHTML = st.lines.length ? st.lines.map((l, i) => `<div class="line"><div>${pname(l.product)}${l.batch_no ? `<div class="small">Batch <b>${esc(l.batch_no)}</b> · MFD ${esc(l.mfd)} · EXP ${esc(l.exp)}<br>${racks(l.qty, l.rack_size).length} rack(s): ${racks(l.qty, l.rack_size).join(" + ")}</div>` : ""}</div>
       <div><b>${l.qty}</b> <button class="secondary" data-i="${i}">✕</button></div></div>`).join("")
       : `<p class="muted">Nothing scanned yet / තවම ස්කෑන් කර නැත</p>`;
     el.querySelectorAll("button[data-i]").forEach((b) => (b.onclick = () => { st.lines.splice(+b.dataset.i, 1); drawLines(); drawSrc(); }));
@@ -568,7 +588,7 @@ function viewMove(type) {
       st.confirming = true;
       document.getElementById("confirm").innerHTML = `<div class="card" style="background:#fff8ec"><b>Please confirm / තහවුරු කරන්න</b><br>
         ${esc(LOC[M.from][0])} → ${esc(LOC[M.to][0])}<br>
-        ${st.lines.map((l) => `${esc(l.product.name_en)} (${esc(l.product.name_si)}): <b>${l.qty}</b>`).join("<br>")}
+        ${st.lines.map((l) => `${esc(l.product.name_en)} (${esc(l.product.name_si)}): <b>${l.qty}</b>${l.batch_no ? ` · batch ${esc(l.batch_no)} · EXP ${esc(l.exp)} · ${racks(l.qty, l.rack_size).length} token(s)` : ""}`).join("<br>")}
         ${note ? `<br>Note: ${esc(note)}` : ""}</div>`;
       btn.textContent = "Confirm & save / තහවුරු කර සුරකින්න"; return;
     }
@@ -578,7 +598,8 @@ function viewMove(type) {
     let entry = { rid: uuid(), type, note, saved_at: now.toISOString(), saved_lk: lkTime(now), bill_no: type === "DISPATCH" ? genBill() : type === "TRANSFER" ? genBill("MS") : undefined,
       user_id: session().user_id, user_name: me().full_name, offline: !navigator.onLine, status: "pending",
       items: st.lines.reduce((acc, l) => { const x = acc.find((a) => a.product_id === l.product.id);
-        if (x) x.qty += l.qty; else acc.push({ product_id: l.product.id, barcode: l.product.barcode, name_en: l.product.name_en, name_si: l.product.name_si, qty: l.qty });
+        if (x) x.qty += l.qty; else acc.push({ product_id: l.product.id, barcode: l.product.barcode, name_en: l.product.name_en, name_si: l.product.name_si, qty: l.qty,
+          ...(l.batch_no ? { batch_no: l.batch_no, mfd: l.mfd, exp: l.exp, rack_size: l.rack_size } : {}) });
         return acc; }, []) };
     S.queue.unshift(entry); saveQueue();
     st.lines = []; document.getElementById("note").value = ""; drawLines(); drawSrc();
@@ -670,7 +691,7 @@ function entryCard(e) {
       ${m && m.received_at_lk && e.offline ? `<br>☁ Reached server ${esc(m.received_at_lk)}` : ""}
       ${e.note ? `<br>📝 ${esc(e.note)}` : ""}${m ? `<br><span class="muted">Server record #${m.id}</span>` : ""}</div>
     ${e.message ? `<p class="${e.status === "synced" ? "small muted" : "err"}">${esc(e.message)}</p>` : ""}
-    ${(e.type === "DISPATCH" || (e.type === "TRANSFER" && e.bill_no)) && e.status !== "attention" ? `<button class="block secondary" data-act="print">🖨 Print bill / PDF – බිල්පත මුද්‍රණය</button>` : ""}
+    ${(e.type === "DISPATCH" || (e.type === "TRANSFER" && e.bill_no)) && e.status !== "attention" ? `<button class="block secondary" data-act="print">🖨 Print bill${e.type === "TRANSFER" && e.items.some((i) => i.batch_no) ? " + rack tokens" : ""} / PDF – බිල්පත මුද්‍රණය</button>` : ""}
     ${e.status === "attention" && e.type !== "RECEIPT" ? `<div class="row"><button class="secondary" data-act="edit">Fix quantity</button><button class="danger" data-act="discard">Discard</button></div>` : ""}
     ${e.status === "attention" && e.type === "RECEIPT" ? `<button class="danger block" data-act="discard">Remove from this phone</button>` : ""}
     ${e.status === "pending" && e.user_id !== (session() || {}).user_id ? `<p class="small err">Waiting for ${esc(e.user_name)} to sign in on this phone.</p>` : ""}
@@ -719,13 +740,33 @@ function viewEntries() {
   draw();
 }
 
+// ================================================================ rack tokens (2 x 2 in, 3 columns, 1 cm gap, 12 per A4)
+function racks(qty, size) { const out = []; size = Math.max(1, +size || qty); for (let left = qty; left > 0; left -= size) out.push(Math.min(size, left)); return out; }
+function rackSize(p) { const mine = LS.get("racks", {}); return mine[p.id] || p.rack_size || ""; }
+function rememberRack(pid, n) { const mine = LS.get("racks", {}); mine[pid] = n; LS.set("racks", mine); }
+function tokenSheets(n) {
+  const toks = [];
+  n.items.forEach((i) => { if (!i.batch_no) return; const r = racks(i.qty, i.rack_size);
+    r.forEach((q, k) => toks.push({ ...i, rq: q, k: k + 1, of: r.length })); });
+  if (!toks.length) return "";
+  const pages = []; for (let i = 0; i < toks.length; i += 12) pages.push(toks.slice(i, i + 12));
+  return pages.map((pg) => `<div class="tk-sheet">${pg.map((t) => `<div class="tk">
+    <div class="tk-co">NEW MONIS BAKERY</div><div class="tk-si">${esc(t.name_si)}</div><div class="tk-en">${esc(t.name_en)}</div>
+    <table><tr><td>Batch / කාණ්ඩය</td><td>${esc(t.batch_no)}</td></tr><tr><td>MFD / නිෂ්පාදිත</td><td>${esc(t.mfd)}</td></tr>
+      <tr><td>EXP / කල් ඉකුත්</td><td>${esc(t.exp)}</td></tr><tr><td>Qty / ප්‍රමාණය</td><td>${t.rq} pcs</td></tr>
+      <tr><td>Rack / රාක්කය</td><td>${t.k} of ${t.of}</td></tr><tr><td>Bill / බිල්පත</td><td>${esc(n.bill_no)}</td></tr></table>
+    <div class="tk-sg">Sign / අත්සන: ______________</div>
+    <div class="tk-bc">${code128svg(t.batch_no)}<div>${esc(t.batch_no)}</div></div></div>`).join("")}</div>`).join("");
+}
+
 // ================================================================ delivery note (print / PDF)
 function genBill(prefix = "DN") {
   const d = lkTime(Date.now()); const A = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
   const r = crypto.getRandomValues(new Uint8Array(4));
   return prefix + d.slice(2, 4) + d.slice(5, 7) + d.slice(8, 10) + "-" + Array.from(r, (x) => A[x % A.length]).join("");
 }
-const noteFromEntry = (e) => ({ bill_no: e.bill_no, saved_lk: e.saved_lk, user_name: e.user_name, note: e.note, items: e.items, synced: e.status === "synced",
+const noteFromEntry = (e) => ({ bill_no: e.bill_no, saved_lk: e.saved_lk, user_name: e.user_name, note: e.note,
+  items: e.movement && e.movement.items && e.movement.items.some((i) => i.batch_no) ? e.movement.items : e.items, synced: e.status === "synced",
   type: e.type, src: e.type === "TRANSFER" ? "PRODUCTION" : e.source || "PRODUCTION", dest: e.type === "TRANSFER" ? "MINI" : e.destination || "SHOP",
   driver: e.driver, vehicle: e.vehicle, preset: e.preset_name, role: (ROLE[me() && me().role] || [""])[0] });
 const noteFromServer = (m) => ({ bill_no: m.bill_no, saved_lk: m.saved_at_lk, user_name: m.user_name, note: m.note, items: m.items, synced: true,
@@ -763,12 +804,17 @@ function printMiniBill(n, total, el) {
       <tr><td>Date &amp; time / දිනය සහ වේලාව</td><td><b>${esc(n.saved_lk)}</b> (Sri Lanka)</td></tr>
       <tr><td>Prepared by (signed in) / සකස් කළේ</td><td><b>${esc(n.user_name)}</b>${n.role ? ` (${esc(n.role)})` : ""}</td></tr>
       ${n.note ? `<tr><td>Note / සටහන</td><td>${esc(n.note)}</td></tr>` : ""}</table>
-    <table class="dn-items"><tr><th>#</th><th>Item / භාණ්ඩය</th><th>Barcode</th><th class="n">Qty sent<br>යැවූ</th><th class="n">Qty checked<br>පරීක්ෂා කළ</th></tr>
+    ${n.items.some((i) => i.batch_no) ? `<table class="dn-items dn-batch"><tr><th>#</th><th>Item / භාණ්ඩය</th><th>Batch No<br>කාණ්ඩ අංකය</th><th>MFD<br>නිෂ්පාදිත</th><th>EXP<br>කල් ඉකුත්</th><th class="n">Racks<br>රාක්ක</th><th class="n">Qty<br>ප්‍රමාණය</th><th class="n">Checked<br>පරීක්ෂා</th></tr>
+      ${n.items.map((i, k) => `<tr><td>${k + 1}</td><td>${esc(i.name_si)}<br>${esc(i.name_en)}</td><td><b>${esc(i.batch_no || "")}</b></td><td>${esc(i.mfd || "")}</td><td>${esc(i.exp || "")}</td>
+        <td class="n">${i.batch_no ? racks(i.qty, i.rack_size).length : ""}</td><td class="n"><b>${i.qty}</b></td><td></td></tr>`).join("")}
+      <tr><td></td><td><b>Total / එකතුව</b></td><td></td><td></td><td></td><td class="n"><b>${n.items.reduce((a, i) => a + (i.batch_no ? racks(i.qty, i.rack_size).length : 0), 0)}</b></td><td class="n"><b>${total}</b></td><td></td></tr></table>`
+    : `<table class="dn-items"><tr><th>#</th><th>Item / භාණ්ඩය</th><th>Barcode</th><th class="n">Qty sent<br>යැවූ</th><th class="n">Qty checked<br>පරීක්ෂා කළ</th></tr>
       ${n.items.map((i, k) => `<tr><td>${k + 1}</td><td>${esc(i.name_si)}<br>${esc(i.name_en)}</td><td>${esc(i.barcode || "")}</td><td class="n"><b>${i.qty}</b></td><td class="n"></td></tr>`).join("")}
-      <tr><td></td><td><b>Total pieces / මුළු කෑලි</b></td><td></td><td class="n"><b>${total}</b></td><td></td></tr></table>
+      <tr><td></td><td><b>Total pieces / මුළු කෑලි</b></td><td></td><td class="n"><b>${total}</b></td><td></td></tr></table>`}
     <table class="dn-sign"><tr><td><b>Sent by / යැවූයේ</b><br>${esc(n.user_name)}<br><br>Signature: ______________________<br>${esc(n.saved_lk.slice(0, 16))}</td>
       <td><b>Checked at Mini Store / පරීක්ෂා කළේ</b><br>Name: ______________________<br><br>Signature: ______________________<br>Date/time: ______________________</td></tr></table>
-    <p class="dn-foot">Stock moved to the Mini Store when this bill was saved. Keep this bill with the goods.${n.synced ? "" : " (Saved on the sender's phone – will sync to the server.)"}</p></div>`;
+    <p class="dn-foot">Stock moved to the Mini Store when this bill was saved. ${n.items.some((i) => i.batch_no) ? "Each rack has a token with the same batch number, dates and quantity (printed with this bill). " : ""}Keep this bill with the goods.${n.synced ? "" : " (Saved on the sender's phone – will sync to the server.)"}</p></div>
+    ${tokenSheets(n)}`;
   document.body.classList.add("print-note");
   const done = () => document.body.classList.remove("print-note");
   window.addEventListener("afterprint", done, { once: true }); setTimeout(done, 60000);
