@@ -1,0 +1,4 @@
+# local test output
+project/test/screens/
+project/test/__pycache__/
+project/app
