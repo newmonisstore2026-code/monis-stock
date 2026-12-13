@@ -113,8 +113,10 @@ a{color:inherit;text-decoration:none}
 
 /* ---- A4 barcode label sheets: labels 3in x 1.4in, 2 columns, 1 cm column gap, 7 rows (v2.11) ---- */
 #labelSheets{--zoom:.45}
-.a4{width:210mm;height:297mm;background:#fff;color:#000;box-sizing:border-box;padding:8mm 0 0 0;
-  margin:0 0 12px;box-shadow:0 2px 10px #0003;zoom:var(--zoom);overflow:hidden}
+.a4{width:210mm;height:297mm;background:#fff;color:#000;box-sizing:border-box;padding:8mm 0 0 0;overflow:hidden}
+@media screen{
+  .a4{margin:0 0 12px;box-shadow:0 2px 10px #0003;zoom:var(--zoom)}
+}
 .a4grid{display:grid;grid-template-columns:76.2mm 76.2mm;grid-auto-rows:35.56mm;column-gap:10mm;row-gap:4mm;justify-content:center}
 .lbl{width:76.2mm;height:35.56mm;box-sizing:border-box;padding:2mm 3mm 1.2mm;display:flex;flex-direction:column;align-items:center;overflow:hidden}
 .a4.cut .lbl{outline:0.2mm dashed #999;outline-offset:0}
@@ -125,8 +127,7 @@ a{color:inherit;text-decoration:none}
   body.print-labels>*:not(main){display:none!important}
   body.print-labels main{padding:0!important;max-width:none!important;margin:0!important}
   body.print-labels main>*:not(#labelSheets){display:none!important}
-  body.print-labels #labelSheets{zoom:1!important}
-  body.print-labels .a4{zoom:1!important;box-shadow:none;margin:0;break-after:page;page-break-after:always}
+  body.print-labels .a4{margin:0;break-after:page;page-break-after:always}
   body.print-labels .a4:last-child{break-after:auto;page-break-after:auto}
 }
 @page labels{size:A4;margin:0}

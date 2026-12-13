@@ -5,6 +5,7 @@ Database: Supabase project `new-monis` (hmlrniqcccrjemltrkgy). All times Asia/Co
 
 | Version | Date (LK) | What changed | Database script |
 |---|---|---|---|
+| v2.11.1 | 2026-12-13 | Keep phone preview scaling out of A4 barcode label printing and PDF output | none |
 | v2.11.0 | 2026-12-12 | Barcode label sheets: 3 in × 1.4 in labels, 2 columns, 1 cm gap, 14 per A4 (bigger barcode and names) | none |
 | v2.10.0 | 2026-12-12 | Add new item: Admin taps ✏ Edit on any item to change Sinhala / English name and barcode (scan, type or "Make a new barcode" = next NM code), see the label and print it; screen shows the next automatic barcode for items without one | none |
 | v2.9.0 | 2026-12-12 | Admin → Reset tab: master reset for trial data (type RESET). Clears every stock entry, bill and balance; keeps items, places, staff, presets, rack sizes; each reset logged; entries saved on phones before the reset are not counted and are cleared from phones | update_10_master_reset.sql |
