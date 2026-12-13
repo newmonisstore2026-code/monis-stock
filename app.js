@@ -79,7 +79,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
-const APP_VERSION = "2.12.0";
+const APP_VERSION = "2.13.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -987,6 +987,14 @@ function viewBranchBill() {
       <label>Send from / යවන්නේ කොහෙන්ද *</label>
       ${srcs.length > 1 ? `<div class="row wrap" id="bbSrc">${srcs.map((c) => `<button type="button" class="${c === st.src ? "" : "secondary"}" data-src="${c}">${esc(LOC[c][0])}<span class="si">${esc(LOC[c][1])}</span></button>`).join("")}</div>`
         : `<p><b>${esc(LOC[srcs[0]][0])}</b> – ${esc(LOC[srcs[0]][1])}</p>`}
+      <section id="bbStock" class="branch-stock" aria-labelledby="bbStockTitle">
+        <h2 id="bbStockTitle">Available stock / දැනට ඇති තොගය</h2>
+        <p id="bbStockTime" class="small muted"></p>
+        <div class="branch-stock-list" tabindex="0" role="region" aria-labelledby="bbStockTitle">
+          <table><thead><tr><th scope="col">Item / භාණ්ඩය</th><th scope="col" class="n">Qty / ප්‍රමාණය</th></tr></thead>
+            <tbody id="bbStockRows"></tbody></table>
+        </div>
+      </section>
       <label>Send to / යවන්නේ කොහාටද *</label><select id="bbBranch"></select>
       <label>Driver name / රියදුරුගේ නම *</label><input id="bbDriver" maxlength="80" autocomplete="off">
       <label>Vehicle no. (optional) / වාහන අංකය</label><input id="bbVehicle" maxlength="30" autocapitalize="characters" autocomplete="off"></div>
@@ -1000,18 +1008,47 @@ function viewBranchBill() {
       <div id="confirm"></div><p id="bbErr" class="err"></p>
       <button class="block" id="save">Save bill / බිල්පත සුරකින්න</button>
       <p class="small muted">Bill number, date & time (Sri Lanka) and your name are added automatically. Works without internet.</p></div>`;
-  const prodAvail = (pid, idx) => ((projectedBalances()[pid] || {})[st.src] || 0) - st.rows.reduce((a, r, i) => a + (i !== idx && r.product.id === pid ? (+r.qty || 0) : 0), 0);
+  let balances = projectedBalances();
+  const prodAvail = (pid) => balances[pid]?.[st.src] ?? 0;
+  const lineAvail = (pid, index) => prodAvail(pid)
+    - st.rows.reduce((total, row, i) => total + (i !== index && row.product.id === pid ? (+row.qty || 0) : 0), 0);
+  const stockRows = document.getElementById("bbStockRows");
+  function drawStock() {
+    const fetchedAt = S.boot.fetched_at;
+    document.getElementById("bbStockTime").textContent = fetchedAt
+      ? `Last synced / අවසන් සමමුහුර්තය: ${lkTime(fetchedAt)}`
+      : "Saved balances / සුරැකි තොගය";
+    const rows = products().filter((p) => prodAvail(p.id) > 0);
+    const html = rows.map((p) => `<tr><td><button type="button" data-item="${p.id}"><span aria-hidden="true">＋</span> ${pname(p)}</button></td>
+      <td class="n">${prodAvail(p.id)}</td></tr>`).join("")
+      || '<tr><td colspan="2" class="muted">No stock available. / තොග නැත.</td></tr>';
+    if (stockRows.innerHTML !== html) stockRows.innerHTML = html;
+  }
   const reset = () => { st.confirming = false; document.getElementById("confirm").innerHTML = ""; document.getElementById("save").textContent = "Save bill / බිල්පත සුරකින්න"; };
+  function updateQuantity(input) {
+    const row = st.rows[+input.dataset.i];
+    const available = Math.max(0, lineAvail(row.product.id, +input.dataset.i));
+    const warning = +row.qty > available && row.qty !== ""
+      ? `Only ${available} available / ඇත්තේ ${available} පමණයි` : "";
+    const line = input.closest(".line");
+    line.querySelector("[data-available]").textContent = available;
+    line.querySelector("[data-warning]").textContent = warning;
+    input.setAttribute("aria-invalid", warning ? "true" : "false");
+  }
   function drawRows() {
     reset(); S.dirty = st.rows.length > 0;
     const el = document.getElementById("bbRows");
     el.innerHTML = st.rows.length ? st.rows.map((r, i) => `<div class="line" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)">
-        <div style="flex:1">${pname(r.product)}<div class="small muted">In ${esc(LOC[st.src][0])} / ඇති: <b>${prodAvail(r.product.id, i)}</b></div>
+        <div style="flex:1">${pname(r.product)}<div class="small muted">In ${esc(LOC[st.src][0])} / ඇති: <b data-available></b></div>
+          <div id="bbWarning${i}" data-warning class="small err" aria-live="polite"></div>
           ${isReturn() ? `<select data-r="${i}" style="margin-top:4px">${Object.keys(REASON).map((k) => `<option value="${k}" ${r.reason === k ? "selected" : ""}>${REASON[k][0]} / ${REASON[k][1]}</option>`).join("")}</select>` : ""}</div>
-        <input type="number" inputmode="numeric" min="1" data-i="${i}" value="${esc(r.qty)}" placeholder="Qty" style="width:96px;text-align:center;font-size:22px;font-weight:800">
+        <input type="number" inputmode="numeric" min="1" data-i="${i}" value="${esc(r.qty)}" placeholder="Qty" aria-label="${esc(r.product.name_en)} quantity" aria-describedby="bbWarning${i}" style="width:96px;text-align:center;font-size:22px;font-weight:800">
         <button class="secondary" data-x="${i}" style="flex:0 0 auto;min-height:48px;padding:4px 12px">✕</button></div>`).join("")
-      : `<p class="muted">Choose a preset or scan items. / ලැයිස්තුවක් තෝරන්න හෝ ස්කෑන් කරන්න.</p>`;
-    el.querySelectorAll("input[data-i]").forEach((inp) => (inp.oninput = () => { st.rows[+inp.dataset.i].qty = inp.value.trim(); reset(); }));
+      : `<p class="muted">Tap a stock item, choose a preset, or scan. / තොගයෙන් භාණ්ඩයක් තෝරන්න, ලැයිස්තුවක් තෝරන්න හෝ ස්කෑන් කරන්න.</p>`;
+    el.querySelectorAll("input[data-i]").forEach((input) => {
+      updateQuantity(input);
+      input.oninput = () => { st.rows[+input.dataset.i].qty = input.value.trim(); updateQuantity(input); reset(); };
+    });
     el.querySelectorAll("[data-x]").forEach((b) => (b.onclick = () => { st.rows.splice(+b.dataset.x, 1); drawRows(); }));
     el.querySelectorAll("select[data-r]").forEach((sl) => (sl.onchange = () => { st.rows[+sl.dataset.r].reason = sl.value; reset(); }));
   }
@@ -1029,21 +1066,39 @@ function viewBranchBill() {
     drawRows();
     const first = document.querySelector("#bbRows input[data-i]"); if (first) first.focus();
   };
+  function selectItem(p) {
+    let i = st.rows.findIndex((r) => r.product.id === p.id);
+    if (i < 0) {
+      st.rows.push({ product: p, qty: "" });
+      i = st.rows.length - 1;
+      drawRows();
+    }
+    document.querySelector(`#bbRows input[data-i="${i}"]`).focus();
+  }
+  stockRows.onclick = (event) => {
+    const button = event.target.closest("button[data-item]");
+    if (button) selectItem(productById(+button.dataset.item));
+  };
   wireScanner((code) => {
     const p = productByBarcode(code); const msg = document.getElementById("bbFind");
     if (!p) { msg.textContent = `No product has barcode "${code}".`; return; }
     msg.textContent = "";
-    let i = st.rows.findIndex((r) => r.product.id === p.id);
-    if (i < 0) { st.rows.push({ product: p, qty: "" }); i = st.rows.length - 1; }
-    drawRows(); const inp = document.querySelector(`#bbRows input[data-i="${i}"]`); if (inp) inp.focus();
+    selectItem(p);
   });
   ["bbBranch", "bbDriver", "bbVehicle", "note"].forEach((id) => (document.getElementById(id).oninput = reset));
   document.querySelectorAll("#bbSrc [data-src]").forEach((b) => (b.onclick = () => {
     st.src = b.dataset.src;
     document.querySelectorAll("#bbSrc [data-src]").forEach((x) => (x.className = x.dataset.src === st.src ? "" : "secondary"));
-    drawDest(); drawRows();
+    document.querySelector(".branch-stock-list").scrollTop = 0;
+    drawDest(); drawStock(); drawRows();
   }));
-  drawRows();
+  drawStock(); drawRows();
+  onDataChanged = () => {
+    renderNet();
+    balances = projectedBalances();
+    drawStock();
+    $app.querySelectorAll("#bbRows input[data-i]").forEach(updateQuantity);
+  };
   document.getElementById("save").onclick = async () => {
     const err = document.getElementById("bbErr"); err.textContent = "";
     const dest = document.getElementById("bbBranch").value, driver = document.getElementById("bbDriver").value.trim();
@@ -1054,7 +1109,12 @@ function viewBranchBill() {
     for (let i = 0; i < st.rows.length; i++) {
       const q = st.rows[i].qty;
       if (!/^\d+$/.test(q) || +q < 1) { err.textContent = `Type the quantity for ${st.rows[i].product.name_en}, or remove it (✕).`; return; }
-      if (+q > prodAvail(st.rows[i].product.id, i)) { err.textContent = `Only ${prodAvail(st.rows[i].product.id, i)} ${st.rows[i].product.name_en} in the ${LOC[st.src][0]}.`; return; }
+      const available = Math.max(0, lineAvail(st.rows[i].product.id, i));
+      if (+q > available) {
+        err.textContent = `Only ${available} ${st.rows[i].product.name_en} in the ${LOC[st.src][0]}.`;
+        document.querySelector(`#bbRows input[data-i="${i}"]`).focus();
+        return;
+      }
     }
     const btn = document.getElementById("save");
     if (!st.confirming) {
@@ -1076,7 +1136,8 @@ function viewBranchBill() {
         if (x) x.qty += +r.qty; else acc.push({ product_id: r.product.id, barcode: r.product.barcode, name_en: r.product.name_en, name_si: r.product.name_si, qty: +r.qty,
           ...(ret ? { reason: r.reason || "UNSOLD" } : {}) });
         return acc; }, []) };
-    S.queue.unshift(entry); saveQueue(); st.rows = []; drawRows(); S.dirty = false;
+    S.queue.unshift(entry); saveQueue(); st.rows = [];
+    balances = projectedBalances(); drawStock(); drawRows(); S.dirty = false;
     if (navigator.onLine) await syncAll();
     entry = S.queue.find((x) => x.rid === entry.rid) || entry;
     st.saving = false; S.busy = false; btn.disabled = false;
