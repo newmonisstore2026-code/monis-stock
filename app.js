@@ -79,7 +79,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
-const APP_VERSION = "2.11.1";
+const APP_VERSION = "2.12.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -788,7 +788,7 @@ function entryCard(e) {
       ${m && m.received_at_lk && e.offline ? `<br>☁ Reached server ${esc(m.received_at_lk)}` : ""}
       ${e.note ? `<br>📝 ${esc(e.note)}` : ""}${m ? `<br><span class="muted">Server record #${m.id}</span>` : ""}</div>
     ${e.message ? `<p class="${e.status === "synced" ? "small muted" : "err"}">${esc(e.message)}</p>` : ""}
-    ${(e.type === "DISPATCH" || (e.type === "TRANSFER" && e.bill_no)) && e.status !== "attention" ? `<button class="block secondary" data-act="print">🖨 Print bill${e.type === "TRANSFER" && e.items.some((i) => i.batch_no) ? " + rack tokens" : ""} / PDF – බිල්පත මුද්‍රණය</button>` : ""}
+    ${(e.type === "DISPATCH" || (e.type === "TRANSFER" && e.bill_no)) && e.status !== "attention" ? `<button class="block secondary" data-act="print">🖨 Print bill${e.type === "TRANSFER" && e.items.some((i) => i.batch_no) ? " + rack tokens" : isShopTokenBill(e.bill_no, e.destination) ? " + item tokens" : ""} / PDF – බිල්පත මුද්‍රණය</button>` : ""}
     ${e.status === "attention" && e.type !== "RECEIPT" ? `<div class="row"><button class="secondary" data-act="edit">Fix quantity</button><button class="danger" data-act="discard">Discard</button></div>` : ""}
     ${e.status === "attention" && e.type === "RECEIPT" ? `<button class="danger block" data-act="discard">Remove from this phone</button>` : ""}
     ${e.status === "pending" && e.user_id !== (session() || {}).user_id ? `<p class="small err">Waiting for ${esc(e.user_name)} to sign in on this phone.</p>` : ""}
@@ -847,14 +847,36 @@ function tokenSheets(n) {
   n.items.forEach((i) => { if (!i.batch_no) return; const r = racks(i.qty, i.rack_size);
     r.forEach((q, k) => toks.push({ ...i, rq: q, k: k + 1, of: r.length })); });
   if (!toks.length) return "";
-  const pages = []; for (let i = 0; i < toks.length; i += 12) pages.push(toks.slice(i, i + 12));
-  return pages.map((pg) => `<div class="tk-sheet">${pg.map((t) => `<div class="tk">
+  return printTokenSheets(toks, (t) => `<div class="tk">
     <div class="tk-co">NEW MONIS BAKERY</div><div class="tk-si">${esc(t.name_si)}</div><div class="tk-en">${esc(t.name_en)}</div>
     <table><tr><td>Batch / කාණ්ඩය</td><td>${esc(t.batch_no)}</td></tr><tr><td>MFD / නිෂ්පාදිත</td><td>${esc(t.mfd)}</td></tr>
       <tr><td>EXP / කල් ඉකුත්</td><td>${esc(t.exp)}</td></tr><tr><td>Qty / ප්‍රමාණය</td><td>${t.rq} pcs</td></tr>
       <tr><td>Rack / රාක්කය</td><td>${t.k} of ${t.of}</td></tr><tr><td>Bill / බිල්පත</td><td>${esc(n.bill_no)}</td></tr></table>
     <div class="tk-sg">Sign / අත්සන: ______________</div>
-    <div class="tk-bc">${code128svg(t.batch_no)}<div>${esc(t.batch_no)}</div></div></div>`).join("")}</div>`).join("");
+    <div class="tk-bc">${code128svg(t.batch_no)}<div>${esc(t.batch_no)}</div></div></div>`);
+}
+
+function printTokenSheets(items, renderToken) {
+  const pages = [];
+  for (let i = 0; i < items.length; i += 12) {
+    pages.push(`<div class="tk-sheet">${items.slice(i, i + 12).map(renderToken).join("")}</div>`);
+  }
+  return pages.join("");
+}
+const isShopTokenBill = (bill, dest) => (!dest || dest === "SHOP") && /^DN\d{6}-[A-Z2-9]{4}$/.test(bill);
+const shopItemToken = (bill, productId) => `T-${bill.slice(2).replace("-", "")}-${Number(productId).toString(36).toUpperCase()}`;
+
+function shopTokenSheets(n) {
+  if (!isShopTokenBill(n.bill_no, n.dest)) return "";
+  return printTokenSheets(n.items, (i) => {
+    const code = shopItemToken(n.bill_no, i.product_id);
+    return `<div class="tk tk-item">
+      <div class="tk-co">NEW MONIS BAKERY</div>
+      <div class="tk-si">${esc(i.name_si)}</div><div class="tk-en">${esc(i.name_en)}</div>
+      <div class="tk-qty">${esc(i.qty)} pcs / කෑලි</div>
+      <div>Main Shop / ප්‍රධාන සාප්පුව</div><div>Bill / බිල්පත <b>${esc(n.bill_no)}</b></div>
+      <div class="tk-bc">${code128svg(code)}<div>${esc(code)}</div></div></div>`;
+  });
 }
 
 // ================================================================ delivery note (print / PDF)
@@ -886,7 +908,8 @@ function printDeliveryNote(n) {
       <tr><td></td><td><b>Total pieces / මුළු කෑලි</b></td><td></td><td class="n"><b>${total}</b></td><td></td></tr></table>
     <table class="dn-sign"><tr><td><b>Sent by / යැවූයේ</b><br>${esc(n.user_name)}<br><br>Signature: ______________________<br>Date/time: ${esc(n.saved_lk)}</td>
       <td><b>Received by / භාරගත්තේ</b><br>Name: ______________________<br><br>Signature: ______________________<br>Date/time: ______________________</td></tr></table>
-    <p class="dn-foot">Shop: in the New Monis app tap "Receive at Shop", scan this barcode, count each item and save.${n.synced ? "" : " (Saved on the sender's phone – will sync to the server.)"}</p></div>`;
+    <p class="dn-foot">Shop: open "Receive delivery" and scan this bill.${isShopTokenBill(n.bill_no, n.dest) ? " Scan each item's token to select its row." : ""} Count each item, enter the actual quantities and confirm.${n.synced ? "" : " (Saved on the sender's phone – will sync to the server.)"}</p></div>
+    ${shopTokenSheets(n)}`;
   document.body.classList.add("print-note");
   const done = () => document.body.classList.remove("print-note");
   window.addEventListener("afterprint", done, { once: true }); setTimeout(done, 60000);
@@ -1114,15 +1137,44 @@ function viewReceive() {
   S.dirty = false;
   $app.innerHTML = `<a href="#home"><button class="secondary">← Back / ආපසු</button></a>
     <h1>${bi(MOVES.RECEIPT.title)}</h1>
-    <p class="muted">Scan the barcode on the delivery note or branch bill, count each item, then confirm.<br><span class="small">බෙදාහැරීමේ පත්‍රිකාවේ බාර්කෝඩ් එක ස්කෑන් කර, එක් එක් භාණ්ඩය ගණන් කර සුරකින්න.</span></p>
-    <div class="card">${scannerHtml().replace("Scan barcode / බාර්කෝඩ් ස්කෑන් කරන්න", "Scan delivery note / බිල්පත ස්කෑන් කරන්න").replace("or type / Bluetooth scanner", "or type bill no. (DN…)")}</div>
+    <p class="muted">Scan the bill first. For Main Shop bills with item tokens, scan each token to select its item. Count the pieces by hand and enter what arrived.<br><span class="small">මුලින් බිල්පත ස්කෑන් කරන්න. භාණ්ඩයේ ටෝකනය ස්කෑන් කර අදාළ පේළිය තෝරන්න. ගණන් කළ ප්‍රමාණය ඇතුළත් කරන්න.</span></p>
+    <div class="card">${scannerHtml().replace("Scan barcode / බාර්කෝඩ් ස්කෑන් කරන්න", "Scan bill, then item tokens / බිල්පත, පසුව ටෝකන් ස්කෑන් කරන්න").replace("or type / Bluetooth scanner", "or type bill or token code")}
+      <p class="small" id="tokenFeedback" role="status" hidden></p></div>
     <div id="dnBox"></div>`;
   const box = document.getElementById("dnBox");
+  const tokenFeedback = document.getElementById("tokenFeedback");
+  let activeBill = null, tokens = new Map(), lookupId = 0;
+  function tokenMessage(message, bad = false) {
+    tokenFeedback.hidden = !message;
+    tokenFeedback.textContent = message;
+    tokenFeedback.classList.toggle("err", bad);
+  }
   async function onCode(code) {
+    if (S.busy) return;
     const bill = String(code).trim().toUpperCase();
+    if (bill.startsWith("T-")) {
+      const row = tokens.get(bill);
+      if (!activeBill) { tokenMessage("Scan the bill before scanning its item tokens. / මුලින් බිල්පත ස්කෑන් කරන්න.", true); return; }
+      if (!row) { tokenMessage("This token does not match an item on this bill. / ටෝකනය මේ බිල්පතට අදාළ නැත.", true); return; }
+      const matched = row.querySelector("[data-token-match]");
+      tokenMessage(matched.hidden
+        ? "Item matched. Enter the quantity you counted. / භාණ්ඩය ගැළපේ. ගණන් කළ ප්‍රමාණය ඇතුළත් කරන්න."
+        : "This token was already scanned. / මේ ටෝකනය දැනටමත් ස්කෑන් කර ඇත.");
+      matched.hidden = false;
+      row.querySelector("input").focus();
+      return;
+    }
+    if (bill === activeBill) return;
+    if (activeBill && !window.confirm("Open a different bill? Unsaved counts on this bill will be cleared. / වෙනත් බිල්පතක් විවෘත කරන්නද?")) return;
+    const request = ++lookupId;
+    activeBill = null;
+    tokens.clear();
+    S.dirty = false;
+    tokenMessage("");
     box.innerHTML = `<p class="muted">Looking up ${esc(bill)}…</p>`;
     let d = null, err = null;
     if (navigator.onLine) { try { d = await rpc("lookup_dispatch", { bill_no: bill }); } catch (e) { if (!e.network) err = e.message; } }
+    if (request !== lookupId || !box.isConnected) return;
     if (!d) d = ((S.boot && S.boot.open_dispatches) || []).find((x) => x.bill_no === bill) || null;
     if (!d) { box.innerHTML = `<p class="err">${esc(err || "Delivery note " + bill + " not found.")}<br>If it was made without internet, ask the sender to open the app while online, then scan again.</p>`; return; }
     if (d.status === "CANCELLED") { box.innerHTML = `<p class="err">Delivery note ${esc(bill)} was cancelled by the Admin.</p>`; return; }
@@ -1131,19 +1183,23 @@ function viewReceive() {
       box.innerHTML = `<p class="err">This delivery note was already received on this phone (see My entries).</p>`; return;
     }
     S.dirty = true;
+    activeBill = d.bill_no;
+    const hasTokens = isShopTokenBill(d.bill_no, d.dest);
     box.innerHTML = `<div class="card found">
       <div style="font-size:20px">🧾 <b>${esc(d.bill_no)}</b></div>
       <div>To / වෙත: <b>${esc(d.dest_name || "Main Shop")}</b> ${d.dest_name_si ? `– ${esc(d.dest_name_si)}` : ""}${d.driver ? `<br><span class="small">🚚 Driver ${esc(d.driver)}${d.vehicle ? " · " + esc(d.vehicle) : ""}</span>` : ""}</div>
       <div class="small">Sent by <b>${esc(d.user_name)}</b> · ${esc(d.saved_at_lk)} (Sri Lanka)${d.note ? `<br>📝 ${esc(d.note)}` : ""}</div>
       ${d.status === "REVIEW" ? `<p class="err small">This note is waiting for Admin review. You can still record your count; it will be posted after the review.</p>` : ""}
       <p class="small muted">Count each item by hand and type the number you actually received. / ඇත්තටම ලැබුණු ගණන ටයිප් කරන්න.</p>
-      ${d.items.map((i) => `<div class="line" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)">
-        <div>${pname(i)}<div class="small muted">Sent / යැවූ: <b>${i.qty}</b>${i.reason ? ` · <b>${REASON[i.reason][0]} / ${REASON[i.reason][1]}</b>` : ""}</div></div>
-        <input type="number" inputmode="numeric" min="0" max="${i.qty}" data-pid="${i.product_id}" data-sent="${i.qty}" style="width:110px;text-align:center;font-size:22px;font-weight:800" placeholder="?"></div>`).join("")}
+      ${d.items.map((i) => `<div class="line"${hasTokens ? ` data-token="${esc(shopItemToken(d.bill_no, i.product_id))}"` : ""} style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)">
+        <div>${pname(i)}<div class="small muted">Sent / යැවූ: <b>${i.qty}</b>${i.reason ? ` · <b>${REASON[i.reason][0]} / ${REASON[i.reason][1]}</b>` : ""}</div>
+        ${hasTokens ? `<div class="small token-match" data-token-match hidden>✓ Token matched / ටෝකනය ගැළපේ</div>` : ""}</div>
+        <input type="number" inputmode="numeric" min="0" max="${i.qty}" data-pid="${i.product_id}" data-sent="${i.qty}" aria-label="Counted quantity / ගණන් කළ ප්‍රමාණය – ${esc(i.name_en)}" style="width:110px;text-align:center;font-size:22px;font-weight:800" placeholder="?"></div>`).join("")}
       <label>Received by (name) / භාරගත් අයගේ නම *</label><input id="rcvBy" maxlength="80" value="${esc(me().full_name)}">
       <label>Note (optional) / සටහන</label><input id="rcvNote" maxlength="500">
       <div id="rcvConfirm"></div><p id="rcvErr" class="err"></p>
       <button class="block" id="rcvSave">Save – order received / ලැබුණා ලෙස සුරකින්න</button></div>`;
+    tokens = new Map([...box.querySelectorAll("[data-token]")].map((row) => [row.dataset.token, row]));
     let confirming = false;
     box.querySelectorAll("input").forEach((i) => (i.oninput = () => { confirming = false; document.getElementById("rcvConfirm").innerHTML = ""; document.getElementById("rcvSave").textContent = "Save – order received / ලැබුණා ලෙස සුරකින්න"; }));
     document.getElementById("rcvSave").onclick = async () => {
@@ -1170,6 +1226,9 @@ function viewReceive() {
       S.queue.unshift(entry); saveQueue(); S.dirty = false;
       if (navigator.onLine) await syncAll();
       entry = S.queue.find((x) => x.rid === entry.rid) || entry; S.busy = false;
+      activeBill = null;
+      tokens.clear();
+      tokenMessage("");
       toast(entry.status === "synced" ? "Order received ✓ / ලැබුණා" : entry.status === "pending" ? "Saved on phone – will sync" : entry.message, entry.status === "attention" ? "bad" : "ok", 6000);
       box.innerHTML = `<h2>Saved / සුරැකිණි</h2>${entryCard(entry)}`; wireEntryActions(box);
     };

@@ -150,5 +150,10 @@ a{color:inherit;text-decoration:none}
 .tk table{width:100%;border-collapse:collapse;margin:0}.tk td{border:0;padding:.05mm 0;font-size:6.6pt;vertical-align:top;background:none}
 .tk td:last-child{text-align:right;font-weight:800;white-space:nowrap}
 .tk-sg{font-size:6.3pt;margin-top:.5mm}.tk-bc{margin-top:auto;text-align:center;font-weight:800;font-size:6.3pt}.tk-bc svg{width:100%;height:6.5mm;display:block}
+.tk-item{text-align:center;font-size:8pt;border-radius:0}
+.tk-item .tk-si,.tk-item .tk-en{white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.tk-item .tk-qty{font-size:13pt;font-weight:800;margin:1.2mm 0}
+.tk-item .tk-bc svg{height:11mm}
+.token-match{color:var(--ok);font-weight:700}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 6px}.chip{min-height:40px!important;padding:4px 10px!important;font-size:15px!important;flex:0 0 auto}
 .row.wrap{flex-wrap:wrap}.row.wrap>button{flex:1 1 40%}
