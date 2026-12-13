@@ -325,8 +325,8 @@ begin
   lock table nm.movements, nm.stock in exclusive mode;
   select count(*) into v_n from nm.movements;
   select coalesce(sum(qty), 0) into v_pcs from nm.stock;
-  delete from nm.movements;   -- items, batches and reasons go with them
-  delete from nm.stock;
+  delete from nm.movements where id is not null;   -- items, batches and reasons go with them
+  delete from nm.stock where product_id is not null;
   insert into nm.resets (by_user_id, by_name, movements_removed, pieces_removed) values (s.user_id, s.full_name, v_n, v_pcs);
   return public.app_bootstrap('{}'::jsonb) || jsonb_build_object('reset', jsonb_build_object('movements_removed', v_n, 'pieces_removed', v_pcs));
 end $$;
