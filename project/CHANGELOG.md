@@ -5,6 +5,7 @@ Database: Supabase project `new-monis` (hmlrniqcccrjemltrkgy). All times Asia/Co
 
 | Version | Date (LK) | What changed | Database script |
 |---|---|---|---|
+| v2.12.1 | 2026-12-21 | App renamed "New Monis Production Stocks" (title, home-screen name "NM Production", header); new icon with cookies | none |
 | v2.12.0 | 2026-12-13 | Main Shop delivery notes include A4 item tokens (2 × 2 in, 3 × 4, 1 cm gaps). Scan the bill, then scan a token to select its item and enter the actual count. | none |
 | v2.11.1 | 2026-12-13 | Keep phone preview scaling out of A4 barcode label printing and PDF output | none |
 | v2.11.0 | 2026-12-12 | Barcode label sheets: 3 in × 1.4 in labels, 2 columns, 1 cm gap, 14 per A4 (bigger barcode and names) | none |
