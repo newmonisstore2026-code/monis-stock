@@ -79,7 +79,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
-const APP_VERSION = "2.12.1";
+const APP_VERSION = "2.13.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -1517,7 +1517,8 @@ async function adminStaff() {
         <div class="row" style="margin-top:8px"><select data-f="role">${Object.keys(ROLE).map((k) => `<option value="${k}" ${k === u.role ? "selected" : ""}>${ROLE[k][0]}</option>`).join("")}</select>
           <button class="secondary" data-f="active" data-v="${u.active ? 0 : 1}">${u.active ? "Switch off" : "Switch on"}</button></div>
         <label class="small">Works at / වැඩ කරන ස්ථානය</label><select data-f="loc">${placeOpts(u.location || "")}</select>
-        <div class="row"><input type="password" placeholder="New password (6+)" data-f="pw"><button class="secondary" data-f="setpw">Set</button></div></div>`).join("")}`;
+        <div class="row"><input type="password" placeholder="New password (6+)" data-f="pw"><button class="secondary" data-f="setpw">Set</button></div>
+        ${u.user_id === (session() && session().user_id) ? "" : `<button class="secondary block" data-f="del" style="margin-top:8px;color:#a3261b;border-color:#a3261b">🗑 Delete sign-in / ඉවත් කරන්න</button><div data-f="delc"></div>`}</div>`).join("")}`;
     const upd = async (uid, p, msg) => { try { draw(await rpc("admin_update_staff", { user_id: uid, ...p })); toast(msg, "ok"); } catch (e) { toast(e.message, "bad"); } };
     const f = document.getElementById("ns");
     f.onsubmit = async (ev) => {
@@ -1540,6 +1541,18 @@ async function adminStaff() {
       c.querySelector('[data-f="role"]').onchange = (e) => upd(uid, { role: e.target.value }, "Role saved");
       c.querySelector('[data-f="active"]').onclick = (e) => upd(uid, { active: e.target.dataset.v === "1" }, "Saved");
       c.querySelector('[data-f="loc"]').onchange = (e) => upd(uid, { location: e.target.value }, "Place saved");
+      const del = c.querySelector('[data-f="del"]');
+      if (del) del.onclick = async () => {
+        const box = c.querySelector('[data-f="delc"]'), name = c.querySelector("b").textContent;
+        if (!del.dataset.sure) {
+          del.dataset.sure = "1"; del.textContent = "Tap again to delete / නැවත ඔබන්න";
+          box.innerHTML = `<p class="small err">Delete ${esc(name)}? They can no longer sign in. Anyone with stock entries is kept – use Switch off for them.<br>${esc(name)} ඉවත් කරනවාද? ඔවුන්ට තවදුරටත් පුරන්න බැහැ.</p>`;
+          return;
+        }
+        del.disabled = true;
+        try { draw(await rpc("admin_delete_staff", { user_id: uid })); toast(`${name} deleted`, "ok"); }
+        catch (e) { toast(e.message, "bad", 8000); del.disabled = false; delete del.dataset.sure; del.textContent = "🗑 Delete sign-in / ඉවත් කරන්න"; box.innerHTML = ""; }
+      };
       c.querySelector('[data-f="setpw"]').onclick = async () => {
         try { await rpc("admin_set_password", { user_id: uid, password: c.querySelector('[data-f="pw"]').value }); toast("Password changed", "ok"); }
         catch (e) { toast(e.message, "bad"); }
