@@ -79,7 +79,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
-const APP_VERSION = "2.13.0";
+const APP_VERSION = "2.14.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -225,8 +225,8 @@ async function syncEntry(e) {
       destination: e.type === "DISPATCH" ? e.destination || "SHOP" : undefined, source: e.type === "DISPATCH" ? e.source || "PRODUCTION" : undefined, driver: e.driver, vehicle: e.vehicle, preset_name: e.preset_name,
       items: e.items.map((i) => ({ product_id: i.product_id, qty: i.qty })),
       reasons: e.type === "DISPATCH" && e.items.some((i) => i.reason) ? e.items.map((i) => ({ product_id: i.product_id, reason: i.reason })) : undefined,
-      batches: (e.type === "TRANSFER" || e.type === "PRODUCTION") && e.items.some((i) => i.batch_no)
-        ? e.items.map((i) => ({ product_id: i.product_id, batch_no: i.batch_no, mfd: i.mfd, exp: i.exp, rack_size: i.rack_size })) : undefined });
+      batches: (e.type === "TRANSFER" || e.type === "PRODUCTION" || e.type === "DISPATCH") && e.items.some((i) => i.batch_no)
+        ? (e.type === "DISPATCH" ? e.items.filter((i) => i.batch_no) : e.items).map((i) => ({ product_id: i.product_id, batch_no: i.batch_no, mfd: i.mfd, exp: i.exp, rack_size: i.rack_size })) : undefined });
   } catch (err) {
     if (err.network) { e.offline = true; e.message = "Waiting for internet"; return "net"; }
     if (err.auth) { S.needSignIn = true; e.message = "Sign in again to sync"; return "auth"; }
@@ -788,7 +788,7 @@ function entryCard(e) {
       ${m && m.received_at_lk && e.offline ? `<br>☁ Reached server ${esc(m.received_at_lk)}` : ""}
       ${e.note ? `<br>📝 ${esc(e.note)}` : ""}${m ? `<br><span class="muted">Server record #${m.id}</span>` : ""}</div>
     ${e.message ? `<p class="${e.status === "synced" ? "small muted" : "err"}">${esc(e.message)}</p>` : ""}
-    ${(e.type === "DISPATCH" || (e.type === "TRANSFER" && e.bill_no)) && e.status !== "attention" ? `<button class="block secondary" data-act="print">🖨 Print bill${e.type === "TRANSFER" && e.items.some((i) => i.batch_no) ? " + rack tokens" : isShopTokenBill(e.bill_no, e.destination) ? " + item tokens" : ""} / PDF – බිල්පත මුද්‍රණය</button>` : ""}
+    ${(e.type === "DISPATCH" || (e.type === "TRANSFER" && e.bill_no)) && e.status !== "attention" ? `<button class="block secondary" data-act="print">🖨 Print bill${e.type === "TRANSFER" && e.items.some((i) => i.batch_no) ? " + rack tokens" : isShopTokenBill(e.bill_no, e.destination) || billKind(e.bill_no) === "BR" ? " + item tokens" : ""} / PDF – බිල්පත මුද්‍රණය</button>` : ""}
     ${e.status === "attention" && e.type !== "RECEIPT" ? `<div class="row"><button class="secondary" data-act="edit">Fix quantity</button><button class="danger" data-act="discard">Discard</button></div>` : ""}
     ${e.status === "attention" && e.type === "RECEIPT" ? `<button class="danger block" data-act="discard">Remove from this phone</button>` : ""}
     ${e.status === "pending" && e.user_id !== (session() || {}).user_id ? `<p class="small err">Waiting for ${esc(e.user_name)} to sign in on this phone.</p>` : ""}
@@ -856,16 +856,38 @@ function tokenSheets(n) {
     <div class="tk-bc">${code128svg(t.batch_no)}<div>${esc(t.batch_no)}</div></div></div>`);
 }
 
-function printTokenSheets(items, renderToken) {
+function printTokenSheets(items, renderToken, perPage = 12, cls = "") {
   const pages = [];
-  for (let i = 0; i < items.length; i += 12) {
-    pages.push(`<div class="tk-sheet">${items.slice(i, i + 12).map(renderToken).join("")}</div>`);
+  for (let i = 0; i < items.length; i += perPage) {
+    pages.push(`<div class="tk-sheet${cls ? " " + cls : ""}">${items.slice(i, i + perPage).map(renderToken).join("")}</div>`);
   }
   return pages.join("");
 }
 const isShopTokenBill = (bill, dest) => (!dest || dest === "SHOP") && /^DN\d{6}-[A-Z2-9]{4}$/.test(bill);
 const shopItemToken = (bill, productId) => `T-${bill.slice(2).replace("-", "")}-${Number(productId).toString(36).toUpperCase()}`;
 
+// Branch delivery bill: one token per tray / pack (quantity split by "per token").
+// 2.5 in x 2.5 in, 2 columns, 1 cm gap between columns, 8 per A4.
+function branchTokenSheets(n, to, from) {
+  const toks = [];
+  n.items.forEach((i) => { const p = productById(i.product_id) || {};
+    const r = racks(i.qty, i.rack_size || p.rack_size || i.qty); r.forEach((q, k) => toks.push({ ...i, rq: q, k: k + 1, of: r.length })); });
+  if (!toks.length) return "";
+  return printTokenSheets(toks, (t) => `<div class="tk tk-br">
+    <div class="tk-co">NEW MONIS BAKERY &amp; RESTAURANT</div>
+    <div class="tk-si">${esc(t.name_si)}</div><div class="tk-en">${esc(t.name_en)}</div>
+    <div class="tk-qty">${t.rq} <span>pcs / කෑලි</span></div>
+    <table>
+      <tr><td>Batch / කාණ්ඩය</td><td>${esc(t.batch_no || "–")}</td></tr>
+      ${t.batch_no ? `<tr><td>MFD → EXP</td><td>${esc(t.mfd)} → ${esc(t.exp)}</td></tr>` : ""}
+      <tr><td>Bill / බිල්පත</td><td>${esc(n.bill_no)}</td></tr>
+      <tr><td>Date / දිනය</td><td>${esc((n.saved_lk || "").slice(0, 16))}</td></tr>
+      <tr><td>From / සිට</td><td>${esc(from[0].replace(/ \(.*\)$/, ""))}</td></tr>
+      <tr><td>To / වෙත</td><td>${esc(to[0])}</td></tr>
+      <tr><td>Sent by / යැවූයේ</td><td>${esc(n.user_name || "")}</td></tr>
+      <tr><td>Token / ටෝකනය</td><td>${t.k} of ${t.of}</td></tr></table>
+    <div class="tk-bc">${code128svg(n.bill_no)}<div>${esc(n.bill_no)}</div></div></div>`, 8, "tk-sheet-br");
+}
 function shopTokenSheets(n) {
   if (!isShopTokenBill(n.bill_no, n.dest)) return "";
   return printTokenSheets(n.items, (i) => {
@@ -944,6 +966,7 @@ function printMiniBill(n, total, el) {
 
 function printBranchBill(n, total, el) {
   const to = LOC[n.dest] || [n.dest, ""], from = LOC[n.src || "PRODUCTION"] || LOC.PRODUCTION;
+  const hasB = n.items.some((i) => i.batch_no);
   el.innerHTML = `<div class="dn">
     <div class="dn-head"><div><b class="dn-co">New Monis Bakery &amp; Restaurant (Pvt) Ltd</b><br>
       <span class="dn-title">${billKind(n.bill_no) === "RT" ? "RETURN BILL<br>ආපසු යැවීමේ බිල්පත" : billKind(n.bill_no) === "TR" ? "BRANCH TRANSFER BILL<br>ශාඛා මාරු බිල්පත" : "BRANCH DELIVERY BILL<br>ශාඛා බෙදාහැරීමේ බිල්පත"}</span><br>${esc(from[0])} → <b>${esc(to[0])}</b><br>${esc(from[1])} → ${esc(to[1])}</div>
@@ -956,13 +979,14 @@ function printBranchBill(n, total, el) {
       <tr><td>Prepared by (signed in) / සකස් කළේ</td><td><b>${esc(n.user_name)}</b>${n.role ? ` (${esc(n.role)})` : ""}</td></tr>
       ${n.preset ? `<tr><td>Preset used / භාවිත කළ ලැයිස්තුව</td><td>${esc(n.preset)}</td></tr>` : ""}
       ${n.note ? `<tr><td>Note / සටහන</td><td>${esc(n.note)}</td></tr>` : ""}</table>
-    <table class="dn-items"><tr><th>#</th><th>Item / භාණ්ඩය</th><th>Barcode</th>${n.items.some((i) => i.reason) ? "<th>Reason<br>හේතුව</th>" : ""}<th class="n">Qty sent<br>යැවූ</th><th class="n">Qty received<br>ලැබුණු</th></tr>
-      ${n.items.map((i, k) => `<tr><td>${k + 1}</td><td>${esc(i.name_si)}<br>${esc(i.name_en)}</td><td>${esc(i.barcode || "")}</td>${n.items.some((x) => x.reason) ? `<td>${i.reason ? `${REASON[i.reason][0]}<br>${REASON[i.reason][1]}` : ""}</td>` : ""}<td class="n"><b>${i.qty}</b></td><td class="n"></td></tr>`).join("")}
-      <tr><td></td><td><b>Total pieces / මුළු කෑලි</b></td><td></td>${n.items.some((x) => x.reason) ? "<td></td>" : ""}<td class="n"><b>${total}</b></td><td></td></tr></table>
+    <table class="dn-items${hasB ? " dn-batch" : ""}"><tr><th>#</th><th>Item / භාණ්ඩය</th>${hasB ? "<th>Batch No<br>කාණ්ඩ අංකය</th><th>MFD<br>නිෂ්පාදිත</th><th>EXP<br>කල් ඉකුත්</th>" : "<th>Barcode</th>"}${n.items.some((i) => i.reason) ? "<th>Reason<br>හේතුව</th>" : ""}<th class="n">Qty sent<br>යැවූ</th><th class="n">Qty received<br>ලැබුණු</th></tr>
+      ${n.items.map((i, k) => `<tr><td>${k + 1}</td><td>${esc(i.name_si)}<br>${esc(i.name_en)}</td>${hasB ? `<td><b>${esc(i.batch_no || "")}</b></td><td>${esc(i.mfd || "")}</td><td>${esc(i.exp || "")}</td>` : `<td>${esc(i.barcode || "")}</td>`}${n.items.some((x) => x.reason) ? `<td>${i.reason ? `${REASON[i.reason][0]}<br>${REASON[i.reason][1]}` : ""}</td>` : ""}<td class="n"><b>${i.qty}</b></td><td class="n"></td></tr>`).join("")}
+      <tr><td></td><td><b>Total pieces / මුළු කෑලි</b></td>${hasB ? "<td></td><td></td><td></td>" : "<td></td>"}${n.items.some((x) => x.reason) ? "<td></td>" : ""}<td class="n"><b>${total}</b></td><td></td></tr></table>
     <table class="dn-sign dn-sign3"><tr><td><b>Prepared by / සකස් කළේ</b><br>${esc(n.user_name)}<br><br>Signature: ____________<br>${esc(n.saved_lk.slice(0, 16))}</td>
       <td><b>Driver / රියදුරු</b><br>${esc(n.driver || "")}<br><br>Signature: ____________<br>Date/time: ____________</td>
       <td><b>Received by / භාරගත්තේ</b><br>Name: ____________<br><br>Signature: ____________<br>Date/time: ____________</td></tr></table>
-    <p class="dn-foot">Branch: open the New Monis app → "Receive delivery", scan this barcode, check each item and confirm. The person who confirms and the time are recorded and shown to the Admin.${n.synced ? "" : " (Saved on the sender's phone – will sync to the server.)"}</p></div>`;
+    <p class="dn-foot">Branch: open the New Monis app → "Receive delivery", scan this barcode, check each item and confirm. The person who confirms and the time are recorded and shown to the Admin.${billKind(n.bill_no) === "BR" ? " Each tray / pack has a token with the item, batch and quantity (printed with this bill)." : ""}${n.synced ? "" : " (Saved on the sender's phone – will sync to the server.)"}</p></div>
+    ${billKind(n.bill_no) === "BR" ? branchTokenSheets(n, to, from) : ""}`;
   document.body.classList.add("print-note");
   const done = () => document.body.classList.remove("print-note");
   window.addEventListener("afterprint", done, { once: true }); setTimeout(done, 60000);
@@ -1002,18 +1026,34 @@ function viewBranchBill() {
       <p class="small muted">Bill number, date & time (Sri Lanka) and your name are added automatically. Works without internet.</p></div>`;
   const prodAvail = (pid, idx) => ((projectedBalances()[pid] || {})[st.src] || 0) - st.rows.reduce((a, r, i) => a + (i !== idx && r.product.id === pid ? (+r.qty || 0) : 0), 0);
   const reset = () => { st.confirming = false; document.getElementById("confirm").innerHTML = ""; document.getElementById("save").textContent = "Save bill / බිල්පත සුරකින්න"; };
+  const tkCount = (r) => (/^\d+$/.test(r.qty) && +r.qty > 0 ? `→ <b>${racks(+r.qty, +r.rack || +r.qty).length}</b> token(s)` : "");
   function drawRows() {
     reset(); S.dirty = st.rows.length > 0;
     const el = document.getElementById("bbRows");
     el.innerHTML = st.rows.length ? st.rows.map((r, i) => `<div class="line" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)">
         <div style="flex:1">${pname(r.product)}<div class="small muted">In ${esc(LOC[st.src][0])} / ඇති: <b>${prodAvail(r.product.id, i)}</b></div>
+          ${st.src === "PRODUCTION" && prodBatches(r.product.id).length ? `<select data-b="${i}" style="margin-top:4px"><option value="">Batch – choose / කාණ්ඩය තෝරන්න</option>${prodBatches(r.product.id).map((b) => `<option value="${esc(b.batch_no)}" ${r.batch_no === b.batch_no ? "selected" : ""}>${esc(b.batch_no)} · MFD ${esc(b.mfd)} · EXP ${esc(b.exp)}</option>`).join("")}</select>${r.batch_no ? `<div class="small">Batch <b>${esc(r.batch_no)}</b> · EXP <b>${esc(r.exp)}</b></div>` : ""}` : ""}
+          ${!isReturn() && !isBranch(st.src) ? `<div class="small" style="margin-top:4px">Per token / ටෝකනයකට <input type="number" inputmode="numeric" min="1" data-k="${i}" value="${esc(r.rack || "")}" placeholder="all" style="width:80px;display:inline-block;min-height:36px;padding:2px 6px"> <span data-tc="${i}">${tkCount(r)}</span></div>` : ""}
           ${isReturn() ? `<select data-r="${i}" style="margin-top:4px">${Object.keys(REASON).map((k) => `<option value="${k}" ${r.reason === k ? "selected" : ""}>${REASON[k][0]} / ${REASON[k][1]}</option>`).join("")}</select>` : ""}</div>
         <input type="number" inputmode="numeric" min="1" data-i="${i}" value="${esc(r.qty)}" placeholder="Qty" style="width:96px;text-align:center;font-size:22px;font-weight:800">
         <button class="secondary" data-x="${i}" style="flex:0 0 auto;min-height:48px;padding:4px 12px">✕</button></div>`).join("")
       : `<p class="muted">Choose a preset or scan items. / ලැයිස්තුවක් තෝරන්න හෝ ස්කෑන් කරන්න.</p>`;
-    el.querySelectorAll("input[data-i]").forEach((inp) => (inp.oninput = () => { st.rows[+inp.dataset.i].qty = inp.value.trim(); reset(); }));
+    el.querySelectorAll("input[data-i]").forEach((inp) => {
+      inp.oninput = () => { st.rows[+inp.dataset.i].qty = inp.value.trim(); reset(); };
+      inp.addEventListener("input", () => { const c = el.querySelector(`[data-tc="${inp.dataset.i}"]`); if (c) c.innerHTML = tkCount(st.rows[+inp.dataset.i]); });
+    });
     el.querySelectorAll("[data-x]").forEach((b) => (b.onclick = () => { st.rows.splice(+b.dataset.x, 1); drawRows(); }));
     el.querySelectorAll("select[data-r]").forEach((sl) => (sl.onchange = () => { st.rows[+sl.dataset.r].reason = sl.value; reset(); }));
+    el.querySelectorAll("input[data-k]").forEach((inp) => {
+      inp.oninput = () => { const r = st.rows[+inp.dataset.k]; r.rack = inp.value.trim(); reset();
+        const c = el.querySelector(`[data-tc="${inp.dataset.k}"]`); if (c) c.innerHTML = tkCount(r); };
+      inp.onchange = () => { const r = st.rows[+inp.dataset.k]; if (/^\d+$/.test(r.rack) && +r.rack > 0) rememberRack(r.product.id, +r.rack); };
+    });
+    el.querySelectorAll("select[data-b]").forEach((sl) => (sl.onchange = () => {
+      const r = st.rows[+sl.dataset.b], b = prodBatches(r.product.id).find((x) => x.batch_no === sl.value);
+      if (b) Object.assign(r, { batch_no: b.batch_no, mfd: b.mfd, exp: b.exp }); else { delete r.batch_no; delete r.mfd; delete r.exp; }
+      const q = document.querySelector(`#bbRows input[data-i="${sl.dataset.b}"]`).value; drawRows();
+      const inp = document.querySelector(`#bbRows input[data-i="${sl.dataset.b}"]`); if (inp) { inp.value = q; inp.focus(); } }));
   }
   const drawDest = () => { const d = document.getElementById("bbBranch"), was = d.value;
     d.innerHTML = `<option value="">Choose… / තෝරන්න</option>` + destOpts(st.src).map(([c, t]) => `<option value="${esc(c)}" ${c === was ? "selected" : ""}>${esc(t)}</option>`).join(""); };
@@ -1024,7 +1064,7 @@ function viewBranchBill() {
     st.preset = p ? p.name : "";
     if (p) {
       const keep = Object.fromEntries(st.rows.map((r) => [r.product.id, r.qty]));
-      st.rows = p.product_ids.map((id) => productById(id)).filter((x) => x && x.active).map((x) => ({ product: x, qty: keep[x.id] || "" }));
+      st.rows = p.product_ids.map((id) => productById(id)).filter((x) => x && x.active).map((x) => ({ product: x, qty: keep[x.id] || "", rack: String(rackSize(x) || "") }));
     }
     drawRows();
     const first = document.querySelector("#bbRows input[data-i]"); if (first) first.focus();
@@ -1034,12 +1074,12 @@ function viewBranchBill() {
     if (!p) { msg.textContent = `No product has barcode "${code}".`; return; }
     msg.textContent = "";
     let i = st.rows.findIndex((r) => r.product.id === p.id);
-    if (i < 0) { st.rows.push({ product: p, qty: "" }); i = st.rows.length - 1; }
+    if (i < 0) { st.rows.push({ product: p, qty: "", rack: String(rackSize(p) || "") }); i = st.rows.length - 1; }
     drawRows(); const inp = document.querySelector(`#bbRows input[data-i="${i}"]`); if (inp) inp.focus();
   });
   ["bbBranch", "bbDriver", "bbVehicle", "note"].forEach((id) => (document.getElementById(id).oninput = reset));
   document.querySelectorAll("#bbSrc [data-src]").forEach((b) => (b.onclick = () => {
-    st.src = b.dataset.src;
+    st.src = b.dataset.src; st.rows.forEach((r) => { delete r.batch_no; delete r.mfd; delete r.exp; });
     document.querySelectorAll("#bbSrc [data-src]").forEach((x) => (x.className = x.dataset.src === st.src ? "" : "secondary"));
     drawDest(); drawRows();
   }));
@@ -1054,6 +1094,8 @@ function viewBranchBill() {
     for (let i = 0; i < st.rows.length; i++) {
       const q = st.rows[i].qty;
       if (!/^\d+$/.test(q) || +q < 1) { err.textContent = `Type the quantity for ${st.rows[i].product.name_en}, or remove it (✕).`; return; }
+      const rk = st.rows[i].rack;
+      if (rk && (!/^\d+$/.test(rk) || +rk < 1)) { err.textContent = `Per token for ${st.rows[i].product.name_en} must be a number (or leave it empty for one token).`; return; }
       if (+q > prodAvail(st.rows[i].product.id, i)) { err.textContent = `Only ${prodAvail(st.rows[i].product.id, i)} ${st.rows[i].product.name_en} in the ${LOC[st.src][0]}.`; return; }
     }
     const btn = document.getElementById("save");
@@ -1061,7 +1103,7 @@ function viewBranchBill() {
       st.confirming = true;
       document.getElementById("confirm").innerHTML = `<div class="card" style="background:#fff8ec;color:#2b1d12"><b>Please confirm / තහවුරු කරන්න</b><br>
         From <b>${esc(LOC[st.src][0])}</b> → To <b>${esc(LOC[dest][0])}</b> · Driver <b>${esc(driver)}</b>${vehicle ? ` · ${esc(vehicle)}` : ""}<br>
-        ${st.rows.map((r) => `${esc(r.product.name_en)} (${esc(r.product.name_si)}): <b>${r.qty}</b>${isReturn() ? ` · ${REASON[r.reason || "UNSOLD"][0]}` : ""}`).join("<br>")}
+        ${st.rows.map((r) => `${esc(r.product.name_en)} (${esc(r.product.name_si)}): <b>${r.qty}</b>${r.batch_no ? ` · batch ${esc(r.batch_no)} · EXP ${esc(r.exp)}` : ""}${isReturn() ? ` · ${REASON[r.reason || "UNSOLD"][0]}` : ""}`).join("<br>")}
         <br>Total pieces: <b>${st.rows.reduce((a, r) => a + +r.qty, 0)}</b></div>`;
       btn.textContent = "Confirm & save bill / තහවුරු කර සුරකින්න"; return;
     }
@@ -1074,7 +1116,7 @@ function viewBranchBill() {
       offline: !navigator.onLine, status: "pending",
       items: st.rows.reduce((acc, r) => { const x = acc.find((a) => a.product_id === r.product.id);
         if (x) x.qty += +r.qty; else acc.push({ product_id: r.product.id, barcode: r.product.barcode, name_en: r.product.name_en, name_si: r.product.name_si, qty: +r.qty,
-          ...(ret ? { reason: r.reason || "UNSOLD" } : {}) });
+          ...(ret ? { reason: r.reason || "UNSOLD" } : {}), ...(r.batch_no && st.src === "PRODUCTION" ? { batch_no: r.batch_no, mfd: r.mfd, exp: r.exp } : {}), ...(!ret && +r.rack > 0 ? { rack_size: +r.rack } : {}) });
         return acc; }, []) };
     S.queue.unshift(entry); saveQueue(); st.rows = []; drawRows(); S.dirty = false;
     if (navigator.onLine) await syncAll();
