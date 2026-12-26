@@ -79,7 +79,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
-const APP_VERSION = "2.14.0";
+const APP_VERSION = "2.15.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -380,6 +380,7 @@ function route() {
   if (a === "branches" && ["STOREKEEPER", "ADMIN"].includes(u.role)) return viewBranches();
   if (a === "receive" && ["MANAGER", "CASHIER", "ADMIN"].includes(u.role)) return viewReceive();
   if (a === "labels" && ["STOREKEEPER", "ADMIN"].includes(u.role)) return viewLabels();
+  if (a === "bags" && ["STOREKEEPER", "ADMIN"].includes(u.role)) return viewBags();
   if (a === "entries") return viewEntries();
   if (a === "additem" && (u.role === "STOREKEEPER" || u.role === "ADMIN")) return viewAddItem();
   if (a === "admin" && u.role === "ADMIN") return viewAdmin(b || "report");
@@ -417,7 +418,7 @@ function expiringCard() {
 }
 function viewHome() {
   const u = me(); const actions = [];
-  if (u.role === "STOREKEEPER") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#move-TRANSFER", MOVES.TRANSFER.title],
+  if (u.role === "STOREKEEPER") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#bags", BAGS], ["#move-TRANSFER", MOVES.TRANSFER.title],
                                              ["#move-DISPATCH", MOVES.DISPATCH.title], ["#branchbill", MOVES.BRANCH.title],
                                              ["#branches", ["Branches & presets", "ශාඛා සහ ලැයිස්තු"]], ["#additem", ["Add new item", "අලුත් භාණ්ඩයක් එක් කරන්න"]], ["#labels", ["Barcode labels (A4)", "බාර්කෝඩ් ලේබල (A4)"]]);
   if (u.role === "MANAGER") actions.push(["#move-COLLECTION", MOVES.COLLECTION.title], ["#move-DISPATCH", MOVES.DISPATCH.title],
@@ -425,7 +426,7 @@ function viewHome() {
                                            ? [`Send / return from ${LOC[u.location][0]} (bill)`, `${LOC[u.location][1]} සිට යැවීම / ආපසු (බිල්පත)`]
                                            : ["Send from Main Shop to Branch (bill)", "ප්‍රධාන සාප්පුවෙන් ශාඛාවට යැවීම (බිල්පත)"]], ["#receive", MOVES.RECEIPT.title]);
   if (u.role === "CASHIER") actions.push(["#receive", MOVES.RECEIPT.title]);
-  if (u.role === "ADMIN") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#move-TRANSFER", MOVES.TRANSFER.title],
+  if (u.role === "ADMIN") actions.push(["#move-PRODUCTION", MOVES.PRODUCTION.title], ["#bags", BAGS], ["#move-TRANSFER", MOVES.TRANSFER.title],
                                        ["#branchbill", MOVES.BRANCH.title], ["#move-DISPATCH", MOVES.DISPATCH.title], ["#move-COLLECTION", MOVES.COLLECTION.title],
                                        ["#receive", MOVES.RECEIPT.title], ["#additem", ["Add new item", "අලුත් භාණ්ඩයක් එක් කරන්න"]]);
   if (u.role === "ADMIN") actions.push(["#admin-bills", ["Bills dashboard", "බිල්පත් පුවරුව"]], ["#branches", ["Branches & presets", "ශාඛා සහ ලැයිස්තු"]], ["#admin-report", ["Reports", "වාර්තා"]], ["#admin-staff", ["Staff sign-ins", "කාර්ය මණ්ඩලය"]],
@@ -434,7 +435,7 @@ function viewHome() {
     const att = attentionCount() + (u.role === "ADMIN" ? (S.boot.review_count || 0) : 0);
     $app.innerHTML = `
       <h1>Hello, ${esc(u.full_name)}<span class="si">${esc(ROLE[u.role][1])}</span></h1>
-      ${expiringCard()}
+      ${lowBagsCard()}${expiringCard()}
       ${actions.map(([h, t]) => `<a href="${h}"><button class="bigbtn">${bi(t)}</button></a>`).join("")}
       <div class="card"><div class="row"><h2 style="margin:0">Stock balances<span class="si">තොග ශේෂ</span></h2>
         <button class="secondary" id="refresh" style="flex:0 0 auto">↻</button></div>${balancesTable()}</div>
@@ -518,6 +519,102 @@ function wireScanner(onCode) {
 }
 
 // ================================================================ stock movement screen
+// ================================================================ bag stock
+const BAGS = ["🛍 Bag Stock", "බෑග් ස්ටොක්"];
+const BAG_KIND = { OPENING: ["Opening stock", "ආරම්භක තොගය"], ADD: ["Bags added", "බෑග් එකතු කළා"], USED: ["Used in production", "නිෂ්පාදනයට ගියා"], COUNT: ["Count corrected", "ගණන නිවැරදි කළා"] };
+const bagList = () => (S.boot && S.boot.bags) || [];
+const bagOf = (pid) => bagList().find((b) => b.product_id === pid);
+const num = (n) => Number(n).toLocaleString("en-US");
+function lowBagsCard() {
+  const low = bagList().filter((b) => b.low && productById(b.product_id)); if (!low.length) return "";
+  return `<a href="#bags" style="color:inherit;text-decoration:none"><div class="card" id="lowBags" style="border-left:6px solid var(--bad);background:#fde3e1">
+    <b class="err">⚠ Bag stock low / බෑග් ස්ටොක් ලෝ</b>
+    ${low.map((b) => `<div style="display:flex;justify-content:space-between;gap:10px;padding:5px 0"><span>${pname(productById(b.product_id))}</span>
+      <span style="text-align:right"><b class="err">${num(b.qty)}</b><br><span class="small muted">min ${num(b.min_qty)}</span></span></div>`).join("")}</div></a>`;
+}
+function bagUseLines(lines) { // shown before a production entry is confirmed
+  const sum = {}; lines.forEach((l) => (sum[l.product.id] = (sum[l.product.id] || 0) + l.qty));
+  const rows = Object.keys(sum).map((id) => { const b = bagOf(+id); if (!b) return "";
+    const used = Math.ceil(sum[id] / b.pieces_per_bag), left = b.qty - used;
+    return `<div class="small">🛍 ${esc(productById(+id).name_en)}: −${num(used)} bags → <b class="${left <= b.min_qty ? "err" : ""}">${num(left)} left / ඉතිරි</b></div>`; }).join("");
+  return rows && `<div style="margin-top:6px">${rows}</div>`;
+}
+function viewBags() {
+  const admin = me().role === "ADMIN";
+  $app.innerHTML = `<a href="#home"><button class="secondary">← Back / ආපසු</button></a>
+    <h1>${bi(BAGS)}</h1>
+    <p class="small muted">Production entries take bags off automatically. / නිෂ්පාදනය ඇතුළත් කරන විට බෑග් ස්වයංක්‍රීයව අඩු වේ.</p>
+    <div id="bagForm"></div><div id="bagList"></div>
+    <h2>Bag history<span class="si">බෑග් ඉතිහාසය</span></h2><div id="bagHist"></div>`;
+  const form = document.getElementById("bagForm"), list = document.getElementById("bagList"), hist = document.getElementById("bagHist");
+  const drawList = () => {
+    const free = products().filter((p) => !bagOf(p.id));
+    list.innerHTML = `${bagList().filter((b) => productById(b.product_id)).map((b) => `<div class="card" data-bag="${b.product_id}" ${b.low ? 'style="border-left:6px solid var(--bad)"' : ""}>
+        <div style="display:flex;justify-content:space-between;gap:10px"><span>${pname(productById(b.product_id))}${b.low ? `<br><span class="st attention">LOW / ලෝ</span>` : ""}</span>
+          <b style="font-size:26px" class="${b.low ? "err" : ""}">${num(b.qty)}</b></div>
+        <div class="small muted">Minimum / අවම: <b>${num(b.min_qty)}</b> · ${b.pieces_per_bag} pc${b.pieces_per_bag > 1 ? "s" : ""} per bag / බෑගයකට කෑලි ${b.pieces_per_bag}</div>
+        ${b.qty < 0 ? `<p class="small err">Below zero – please count the bags. / බෑග් ගණන් කර නිවැරදි කරන්න.</p>` : ""}
+        <button class="block" data-do="ADD">+ Add bags / බෑග් එකතු කරන්න</button>
+        ${admin ? `<div class="row"><button class="secondary" data-do="COUNT">Correct count<span class="si">ගණන හදන්න</span></button><button class="secondary" data-do="SETUP">Settings<span class="si">සැකසුම්</span></button></div>` : ""}</div>`).join("")
+      || `<p class="muted">${admin ? "No bags yet. Add the first one below. / පළමු බෑග් එක පහළින් එකතු කරන්න." : "The Admin has not added bags yet. / පරිපාලක තවම බෑග් එකතු කර නැත."}</p>`}
+      ${admin && free.length ? `<button class="block ghost" id="newBag">+ New bag type / අලුත් බෑග් වර්ගයක්</button>` : ""}`;
+    list.querySelectorAll("[data-do]").forEach((x) => (x.onclick = () => openForm(x.dataset.do, +x.closest("[data-bag]").dataset.bag)));
+    const nb = document.getElementById("newBag"); if (nb) nb.onclick = () => openForm("NEW");
+  };
+  const drawHist = async () => {
+    try {
+      const rows = await rpc("bag_history", {}); if (!hist.isConnected) return;
+      hist.innerHTML = rows.length ? rows.map((r) => `<div class="card" style="padding:10px 14px;margin:8px 0"><div style="display:flex;justify-content:space-between;gap:10px">
+          <span>${pname(r)}<br><span class="small">${esc(BAG_KIND[r.kind][0])} / ${esc(BAG_KIND[r.kind][1])}</span></span>
+          <span style="text-align:right"><b>${r.qty > 0 ? "+" : ""}${num(r.qty)}</b><br><span class="small muted">= ${num(r.qty_after)}</span></span></div>
+        <div class="small muted">${esc(r.at_lk.slice(0, 16))} · ${esc(r.staff_name)}${r.note ? ` · 📝 ${esc(r.note)}` : ""}</div></div>`).join("") : `<p class="muted">Nothing yet / තවම නැත</p>`;
+    } catch (e) { if (hist.isConnected) hist.innerHTML = `<p class="muted">${e.network ? "History needs internet / අන්තර්ජාලය අවශ්‍යයි" : esc(e.message)}</p>`; }
+  };
+  const close = () => { form.innerHTML = ""; };
+  function openForm(kind, pid) {
+    const b = bagOf(pid), p = productById(pid), rid = uuid(); let sure = false; // same rid if the save is tried again
+    const nf = (name, label, v = "", min = 0, max = 9999999) => `<label>${label}</label><input name="${name}" type="number" inputmode="numeric" min="${min}" max="${max}" step="1" value="${v}" required>`;
+    const setup = (x) => nf("min_qty", "Minimum level (alert) / අවම මට්ටම *", x ? x.min_qty : "") + nf("pieces_per_bag", "Pieces in one bag / බෑගයකට කෑලි ගණන *", x ? x.pieces_per_bag : 1, 1, 9999);
+    form.innerHTML = `<div class="card found"><form>
+      <h2 style="margin-top:0">${kind === "NEW" ? bi(["New bag type", "අලුත් බෑග් වර්ගයක්"]) : `${pname(p)} – ${kind === "ADD" ? "Add bags / එකතු කරන්න" : kind === "COUNT" ? "Correct count / ගණන හදන්න" : "Settings / සැකසුම්"}`}</h2>
+      ${kind === "NEW" ? `<label>Item / භාණ්ඩය *</label><select name="product_id">${products().filter((x) => !bagOf(x.id)).map((x) => `<option value="${x.id}">${esc(x.name_si)} / ${esc(x.name_en)}</option>`).join("")}</select>
+        ${nf("qty", "Bags in stock now / දැනට ඇති බෑග් ගණන *")}${setup()}` : ""}
+      ${kind === "ADD" ? nf("qty", "How many bags came in / ආ බෑග් ගණන *", "", 1) : ""}
+      ${kind === "COUNT" ? nf("qty", `Real count now (app shows ${num(b.qty)}) / සැබෑ ගණන *`) : ""}
+      ${kind === "SETUP" ? setup(b) : ""}
+      ${kind === "ADD" || kind === "COUNT" ? `<label>Note (optional) / සටහන</label><input name="note" maxlength="200">` : ""}
+      <div id="bagSure"></div><button class="block" id="bagSave">Save / සුරකින්න</button>
+      <button type="button" class="block secondary" id="bagCancel">Cancel / අවලංගු කරන්න</button>
+      ${kind === "SETUP" ? `<button type="button" class="block ghost" id="bagOff">Stop keeping bags for this item / මේ බෑග් එක ඉවත් කරන්න</button>` : ""}</form></div>`;
+    form.scrollIntoView({ block: "center" });
+    const f = form.querySelector("form"), btn = document.getElementById("bagSave"), box = document.getElementById("bagSure");
+    const unsure = () => { sure = false; box.innerHTML = ""; btn.textContent = "Save / සුරකින්න"; };
+    f.oninput = unsure; document.getElementById("bagCancel").onclick = close;
+    const send = async (body) => {
+      btn.disabled = true; S.busy = true;
+      try {
+        const r = await rpc("bag_save", body); S.boot.bags = r.bags; LS.set("boot", S.boot);
+        close(); drawList(); drawHist(); toast("Saved ✓ / සුරැකිණි", "ok");
+      } catch (e) { toast(e.network ? "No internet – not confirmed yet. Tap Save again when online. / අන්තර්ජාලය නැත" : e.message, "bad", 7000); btn.disabled = false; }
+      finally { S.busy = false; }
+    };
+    f.onsubmit = (ev) => {
+      ev.preventDefault(); const v = Object.fromEntries(new FormData(f)); const id = pid || +v.product_id, q = +v.qty;
+      if (!sure) {
+        sure = true; const n = esc(productById(id).name_en);
+        box.innerHTML = `<div class="card" style="background:#fff8ec"><b>Please confirm / තහවුරු කරන්න</b><br>${
+          kind === "ADD" ? `${n}: ${num(b.qty)} + ${num(q)} = <b>${num(b.qty + q)}</b> bags` : kind === "COUNT" ? `${n}: ${num(b.qty)} → <b>${num(q)}</b> bags`
+          : `${n}: ${kind === "NEW" ? `<b>${num(q)}</b> bags, ` : ""}minimum <b>${num(v.min_qty)}</b>, <b>${esc(v.pieces_per_bag)}</b> pc per bag`}</div>`;
+        btn.textContent = "Confirm & save / තහවුරු කර සුරකින්න"; return;
+      }
+      send({ ...v, action: kind === "NEW" ? "SETUP" : kind, product_id: id, request_id: rid });
+    };
+    const off = document.getElementById("bagOff");
+    if (off) off.onclick = () => { if (!off.dataset.sure) { off.dataset.sure = "1"; off.textContent = "Tap again to stop / නැවත ඔබන්න"; return; } send({ action: "OFF", product_id: pid }); };
+  }
+  onDataChanged = () => { renderNet(); drawList(); };
+  drawList(); drawHist();
+}
 function viewMove(type) {
   const M = MOVES[type];
   if (!M.roles.includes(me().role)) { $app.innerHTML = `<p class="err">Not allowed for your role.</p>`; return; }
@@ -633,7 +730,7 @@ function viewMove(type) {
       document.getElementById("confirm").innerHTML = `<div class="card" style="background:#fff8ec"><b>Please confirm / තහවුරු කරන්න</b><br>
         ${esc(LOC[M.from][0])} → ${esc(LOC[M.to][0])}<br>
         ${st.lines.map((l) => `${esc(l.product.name_en)} (${esc(l.product.name_si)}): <b>${l.qty}</b>${l.batch_no ? ` · batch ${esc(l.batch_no)} · MFD ${esc(l.mfd)} · EXP ${esc(l.exp)}${l.rack_size ? ` · ${racks(l.qty, l.rack_size).length} token(s)` : ""}` : ""}`).join("<br>")}
-        ${note ? `<br>Note: ${esc(note)}` : ""}</div>`;
+        ${type === "PRODUCTION" ? bagUseLines(st.lines) : ""}${note ? `<br>Note: ${esc(note)}` : ""}</div>`;
       btn.textContent = "Confirm & save / තහවුරු කර සුරකින්න"; return;
     }
     if (st.saving) return; st.saving = true; S.busy = true; btn.disabled = true;
@@ -1453,7 +1550,7 @@ function adminReset() {
     <div class="card" style="border-left:6px solid var(--bad)">
       <p><b>Use this only to clear trial data.</b> / අත්හදා බැලීමේ දත්ත මකන්න පමණක් භාවිත කරන්න.</p>
       <p><b>Clears / මකයි:</b> every stock entry, bill, delivery note, return and balance in every place – stock starts from zero.<br>
-         <b>Keeps / තබා ගනී:</b> items &amp; barcodes, places (Main Shop, branches…), staff sign-ins, presets and rack sizes.</p>
+         <b>Keeps / තබා ගනී:</b> items &amp; barcodes, bag stock (බෑග් ස්ටොක්), places (Main Shop, branches…), staff sign-ins, presets and rack sizes.</p>
       <p class="small">Entries still waiting on any phone from before the reset will not be counted. This cannot be undone.<br>
          මෙය ආපසු හැරවිය නොහැක.</p>
       <label>Type <b>RESET</b> to confirm / තහවුරු කිරීමට RESET ලියන්න</label>
@@ -1649,8 +1746,8 @@ async function start() {
       if (!hadController || reloading) return;
       reloading = true;
       const go = () => {
-        const onEntryScreen = /^#(move|receive|additem)/.test(location.hash);
-        if (S.busy || S.syncing || S.dirty || (onEntryScreen && document.querySelector("#lines .line, #dnBox .found"))) {
+        const onEntryScreen = /^#(move|receive|additem|bags)/.test(location.hash);
+        if (S.busy || S.syncing || S.dirty || (onEntryScreen && document.querySelector("#lines .line, #dnBox .found, #bagForm form"))) {
           document.getElementById("netbar").className = "netbar wait";
           document.getElementById("netbar").textContent = "New version ready – it will update after you save. / අලුත් සංස්කරණය සූදානම්";
           return setTimeout(go, 2000);

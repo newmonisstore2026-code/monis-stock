@@ -16,7 +16,7 @@ from urllib.parse import urlparse, parse_qs
 APP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app")
 PSQL = ["psql", "-h", "/tmp/pg", "-p", "54329", "-U", "postgres", "-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1"]
 RPCS = {"app_bootstrap", "post_movement", "resolve_review", "recent_movements", "report",
-        "admin_list_staff", "add_product", "lookup_dispatch", "save_branch", "save_preset", "list_bills", "resolve_difference", "admin_update_staff", "admin_set_password", "admin_save_product", "write_off_returns", "admin_master_reset", "admin_delete_staff"}
+        "admin_list_staff", "add_product", "lookup_dispatch", "save_branch", "save_preset", "list_bills", "resolve_difference", "admin_update_staff", "admin_set_password", "admin_save_product", "write_off_returns", "admin_master_reset", "admin_delete_staff", "bag_save", "bag_history"}
 
 
 def psql(db, sql, **vars_):
