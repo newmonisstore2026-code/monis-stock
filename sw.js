@@ -1,6 +1,6 @@
 // New Monis Production Stocks - service worker: lets the app open with no internet.
 // Change VERSION whenever you upload new app files.
-const VERSION = "nm-stock-v2.15.0";
+const VERSION = "nm-stock-v2.16.0";
 const SHELL = ["./", "./index.html", "./styles.css", "./app.js", "./config.js", "./code128.js",
   "./manifest.webmanifest", "./icon-192.png", "./icon-512.png"];
 

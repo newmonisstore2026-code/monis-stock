@@ -5,6 +5,7 @@ Database: Supabase project `new-monis` (hmlrniqcccrjemltrkgy). All times Asia/Co
 
 | Version | Date (LK) | What changed | Database script |
 |---|---|---|---|
+| v2.16.0 | 2026-12-26 | Bag Stock: Admin can reset the bag stock (type RESET). All bag counts go to 0 and bag history is cleared; bag types, minimum levels and production stock stay | update_15_bag_reset.sql |
 | v2.15.0 | 2026-12-26 | Bag Stock screen (Storekeeper, Admin): bags per item, minimum level, pieces per bag, add bags, correct count, history. Production intake takes the bags off automatically, once per entry. At the minimum level: red "Bag stock low" card on the home screen and a Telegram message to the owner (edge function bag-stock-telegram, retried until delivered). Master reset keeps bag stock | update_14_bag_stock.sql |
 | v2.14.0 | 2026-12-21 | Send to Branch: from the Production Store choose a production batch for each item (batch no, MFD, EXP on the bill); "Per token" quantity per item; branch delivery bills (BR…) print item tokens under the bill: 2.5 in × 2.5 in, 2 columns, 1 cm gap, 8 per A4 (item, quantity, batch, MFD→EXP, bill no, date & time, from → to, sent by, token k of n, bill barcode) | update_13_branch_batches.sql |
 | v2.13.0 | 2026-12-21 | Admin → Staff: 🗑 Delete sign-in (tap twice to confirm). Cannot delete yourself; staff with stock entries are kept (use Switch off). Sign-ups from other New Monis apps (Snacks, Display) no longer appear in the Stock staff list | update_12_delete_staff.sql |

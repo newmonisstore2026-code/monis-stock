@@ -67,6 +67,11 @@ def db_tests(adm, st, mgr):
     q("alter table net.calls_x rename to calls"); q("select nm.bag_alerts_send()"); check("…and the alert goes out later", calls() == 4)
     bag(adm, "OFF", pid=2); prod(st, 95, pid=2); check("Switched-off bag is not used", qty(2) == 90)
     before = qty(); call(adm, "admin_master_reset", {"confirm": "RESET"}); check("Master reset keeps bag stock", qty() == before)
+    n = calls(); stock = q("select sum(qty) from nm.stock")
+    check("Storekeeper cannot reset bags", not call(st, "bag_reset", {"confirm": "RESET"})[0]); check("Reset needs the word RESET", not call(adm, "bag_reset", {})[0] and qty() == before)
+    ok, r = call(adm, "bag_reset", {"confirm": "RESET"}); check("Bag reset: counts 0, types and minimum kept", ok and qty() == 0 and r["bags"][0]["min_qty"] == 8700, r)
+    check("Bag reset sends no Telegram and leaves production stock", calls() == n and q("select sum(qty) from nm.stock") == stock)
+    bag(st, "ADD", qty=9000); check("Refill after reset: no alert", calls() == n and qty() == 9000); prod(st, 300); check("Alert works again after a reset", calls() == n + 1)
     check("Phones cannot call internal functions or tables", q("select has_function_privilege('authenticated','nm.bag_alerts_send()','execute') or has_table_privilege('authenticated','nm.bags','select') or has_function_privilege('anon','public.bag_save(jsonb)','execute')") == "f")
 
 
@@ -105,6 +110,10 @@ async def ui_tests():
         await sp.goto(BASE + "#home"); await sp.wait_for_selector("#lowBags"); check("Low bags at the top of the Storekeeper home", "1,510" in await sp.inner_text("#lowBags"))
         await ap.goto(BASE + "#home"); await ap.wait_for_selector("#lowBags"); check("Low bags at the top of the Admin home", "1,510" in await ap.inner_text("#lowBags"))
         await ap.screenshot(path=f"{HERE}/screens/50_home_low.png"); await ap.click("#lowBags"); await ap.wait_for_selector("#bagHist .card"); await ap.screenshot(path=f"{HERE}/screens/51_bags.png", full_page=True)
+        check("Storekeeper has no reset button", await sp.goto(BASE + "#bags") is None or await sp.locator("#bagReset").count() == 0)
+        await ap.click("#bagReset"); check("Reset button off until RESET is typed", await ap.is_disabled("#brBtn"))
+        await ap.fill("#brTxt", "RESET"); await ap.screenshot(path=f"{HERE}/screens/53_reset.png"); await ap.click("#brBtn"); await ap.wait_for_selector("#bagForm form", state="detached")
+        check("Admin resets bag stock on the phone", qty() == 0 and "2,000" in await ap.inner_text("#bagList"))
         mctx, mp = await phone("manager1"); check("Manager sees no bag button or card", await mp.locator('a[href="#bags"]').count() == 0)
         check("No JavaScript errors", not errs, errs); await b.close()
     srv.shutdown()

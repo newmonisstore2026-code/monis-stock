@@ -79,7 +79,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
-const APP_VERSION = "2.15.0";
+const APP_VERSION = "2.16.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -545,7 +545,8 @@ function viewBags() {
     <h1>${bi(BAGS)}</h1>
     <p class="small muted">Production entries take bags off automatically. / නිෂ්පාදනය ඇතුළත් කරන විට බෑග් ස්වයංක්‍රීයව අඩු වේ.</p>
     <div id="bagForm"></div><div id="bagList"></div>
-    <h2>Bag history<span class="si">බෑග් ඉතිහාසය</span></h2><div id="bagHist"></div>`;
+    <h2>Bag history<span class="si">බෑග් ඉතිහාසය</span></h2><div id="bagHist"></div>
+    ${admin ? `<button class="block ghost" id="bagReset" style="color:var(--bad);border-color:var(--bad);margin-top:24px">Reset bag stock / බෑග් ස්ටොක් නැවත සකසන්න</button>` : ""}`;
   const form = document.getElementById("bagForm"), list = document.getElementById("bagList"), hist = document.getElementById("bagHist");
   const drawList = () => {
     const free = products().filter((p) => !bagOf(p.id));
@@ -612,6 +613,26 @@ function viewBags() {
     const off = document.getElementById("bagOff");
     if (off) off.onclick = () => { if (!off.dataset.sure) { off.dataset.sure = "1"; off.textContent = "Tap again to stop / නැවත ඔබන්න"; return; } send({ action: "OFF", product_id: pid }); };
   }
+  const rb = document.getElementById("bagReset");
+  if (rb) rb.onclick = () => {
+    form.innerHTML = `<div class="card" style="border-left:6px solid var(--bad)"><form><h2 style="margin-top:0">${bi(["Reset bag stock", "බෑග් ස්ටොක් නැවත සකසන්න"])}</h2>
+      <p>Every bag count goes to <b>0</b> and the bag history is cleared. Bag types and minimum levels stay. Production stock does not change. This cannot be undone.
+        <span class="si">සියලුම බෑග් ගණන් 0 වේ, බෑග් ඉතිහාසය මැකේ. බෑග් වර්ග සහ අවම මට්ටම් එලෙසම තිබේ. නිෂ්පාදන තොගය වෙනස් නොවේ. ආපසු හැරවිය නොහැක.</span></p>
+      <label>Type <b>RESET</b> to confirm / තහවුරු කිරීමට RESET ලියන්න</label><input id="brTxt" autocomplete="off" autocapitalize="characters">
+      <button class="danger block" id="brBtn" disabled>Reset now / දැන් නැවත සකසන්න</button>
+      <button type="button" class="block secondary" id="brNo">Cancel / අවලංගු කරන්න</button></form></div>`;
+    form.scrollIntoView({ block: "center" });
+    const t = document.getElementById("brTxt"), btn = document.getElementById("brBtn"), ok = () => t.value.trim() === "RESET";
+    t.oninput = () => (btn.disabled = !ok()); document.getElementById("brNo").onclick = close;
+    form.querySelector("form").onsubmit = async (ev) => {
+      ev.preventDefault(); if (!ok()) return; btn.disabled = true; S.busy = true;
+      try {
+        const r = await rpc("bag_reset", { confirm: "RESET" }); S.boot.bags = r.bags; LS.set("boot", S.boot);
+        close(); drawList(); drawHist(); toast("Bag stock reset ✓ / නැවත සැකසුවා", "ok");
+      } catch (e) { toast(e.network ? "No internet – try again when online / අන්තර්ජාලය නැත" : e.message, "bad", 7000); btn.disabled = false; }
+      finally { S.busy = false; }
+    };
+  };
   onDataChanged = () => { renderNet(); drawList(); };
   drawList(); drawHist();
 }
