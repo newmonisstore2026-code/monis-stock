@@ -79,7 +79,7 @@ function lkTime(d) { // "YYYY-MM-DD HH:MM:SS" in Sri Lanka time
   const p = Object.fromEntries(LKFMT.formatToParts(new Date(d)).map((x) => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
 }
-const APP_VERSION = "2.18.0";
+const APP_VERSION = "2.19.0";
 const todayLk = () => lkTime(Date.now()).slice(0, 10);
 let toastTimer;
 function toast(msg, kind = "info", ms = 3500) {
@@ -382,6 +382,7 @@ function route() {
   if (a === "labels" && ["STOREKEEPER", "ADMIN"].includes(u.role)) return viewLabels();
   if (a === "bags" && ["STOREKEEPER", "ADMIN"].includes(u.role)) return viewBags();
   if (a === "entries") return viewEntries();
+  if (a === "void" && ["STOREKEEPER", "MANAGER", "CASHIER", "ADMIN"].includes(u.role)) return viewVoid(b);
   if (a === "additem" && (u.role === "STOREKEEPER" || u.role === "ADMIN")) return viewAddItem();
   if (a === "report" && u.role === "STOREKEEPER") return viewReport();
   if (a === "daily" && ["STOREKEEPER", "ADMIN"].includes(u.role)) return viewDaily();
@@ -438,12 +439,14 @@ function viewHome() {
     const att = attentionCount() + (u.role === "ADMIN" ? (S.boot.review_count || 0) : 0);
     $app.innerHTML = `
       <h1>Hello, ${esc(u.full_name)}<span class="si">${esc(ROLE[u.role][1])}</span></h1>
+      ${u.role === "ADMIN" && S.boot.void_waiting ? `<a href="#void" style="text-decoration:none;color:inherit"><div class="card" style="border-left:6px solid var(--bad)"><b>🗑 ${S.boot.void_waiting} delete request${S.boot.void_waiting > 1 ? "s" : ""} waiting for you</b><span class="si">මකන්න ඉල්ලීම් ${S.boot.void_waiting}ක් ඔබේ අනුමැතිය බලාපොරොත්තුවෙන්</span></div></a>` : ""}
       ${lowBagsCard()}${expiringCard()}
       ${actions.map(([h, t]) => `<a href="${h}"><button class="bigbtn">${bi(t)}</button></a>`).join("")}
       <div class="card"><div class="row"><h2 style="margin:0">Stock balances<span class="si">තොග ශේෂ</span></h2>
         <button class="secondary" id="refresh" style="flex:0 0 auto">↻</button></div>${balancesTable()}</div>
       <a href="#entries"><button class="bigbtn secondary">${bi(["My entries", "මගේ සටහන්"])}
         ${pendingCount() ? `<span class="badge" style="background:#d89b1d">${pendingCount()}</span>` : ""}${att ? `<span class="badge">${att}</span>` : ""}</button></a>
+      <a href="#void"><button class="bigbtn secondary">${bi(VOID)}</button></a>
       <p class="small muted" style="text-align:center">App version ${APP_VERSION} · updates itself / ස්වයංක්‍රීයව යාවත්කාලීන වේ</p>`;
     document.getElementById("refresh").onclick = async () => {
       try { await refreshBoot(); draw(); toast("Updated", "ok", 1200); } catch (e) { toast(e.network ? "Offline – showing saved balances" : e.message, "bad"); }
@@ -524,7 +527,7 @@ function wireScanner(onCode) {
 // ================================================================ stock movement screen
 // ================================================================ bag stock
 const BAGS = ["🛍 Bag Stock", "බෑග් ස්ටොක්"];
-const BAG_KIND = { OPENING: ["Opening stock", "ආරම්භක තොගය"], ADD: ["Bags added", "බෑග් එකතු කළා"], USED: ["Used in production", "නිෂ්පාදනයට ගියා"], COUNT: ["Count corrected", "ගණන නිවැරදි කළා"] };
+const BAG_KIND = { OPENING: ["Opening stock", "ආරම්භක තොගය"], ADD: ["Bags added", "බෑග් එකතු කළා"], USED: ["Used in production", "නිෂ්පාදනයට ගියා"], COUNT: ["Count corrected", "ගණන නිවැරදි කළා"], RETURN: ["Back – entry deleted", "ආපසු – සටහන මැකුවා"] };
 const bagList = () => (S.boot && S.boot.bags) || [];
 const bagOf = (pid) => bagList().find((b) => b.product_id === pid);
 const num = (n) => Number(n).toLocaleString("en-US");
@@ -919,6 +922,7 @@ function entryCard(e) {
       ${e.note ? `<br>📝 ${esc(e.note)}` : ""}${m ? `<br><span class="muted">Server record #${m.id}</span>` : ""}</div>
     ${e.message ? `<p class="${e.status === "synced" ? "small muted" : "err"}">${esc(e.message)}</p>` : ""}
     ${(e.type === "DISPATCH" || (e.type === "TRANSFER" && e.bill_no)) && e.status !== "attention" ? `<button class="block secondary" data-act="print">🖨 Print bill${e.type === "TRANSFER" && e.items.some((i) => i.batch_no) ? " + rack tokens" : isShopTokenBill(e.bill_no, e.destination) || billKind(e.bill_no) === "BR" ? " + item tokens" : ""} / PDF – බිල්පත මුද්‍රණය</button>` : ""}
+    ${voidLine(e)}
     ${e.status === "attention" && e.type !== "RECEIPT" ? `<div class="row"><button class="secondary" data-act="edit">Fix quantity</button><button class="danger" data-act="discard">Discard</button></div>` : ""}
     ${e.status === "attention" && e.type === "RECEIPT" ? `<button class="danger block" data-act="discard">Remove from this phone</button>` : ""}
     ${e.status === "pending" && e.user_id !== (session() || {}).user_id ? `<p class="small err">Waiting for ${esc(e.user_name)} to sign in on this phone.</p>` : ""}
@@ -965,6 +969,118 @@ function viewEntries() {
   };
   onDataChanged = () => { renderNet(); draw(); };
   draw();
+}
+
+// ================================================================ delete a wrong bill or entry (staff ask, the Admin approves; stock goes back)
+const VOID = ["Delete a wrong bill / entry", "වැරදි බිල්පතක් / සටහනක් මැකීම"];
+const VOID_STATE = {
+  PENDING: ["Waiting for the Admin", "Admin අනුමත කරනකම්", "pending"], DELETED: ["Deleted ✓ – stock went back", "මැකුවා ✓ – තොගය ආපසු ගියා", "cancelled"],
+  REJECTED: ["Not deleted – Admin refused", "මැකුවේ නැහැ – Admin ප්‍රතික්ෂේප කළා", "attention"],
+};
+function voidLine(e) { // on "My entries": where the request stands, or the way to ask
+  if (!e.movement || !["synced", "review"].includes(e.status) || e.type === "RECEIPT") return "";
+  const v = ((S.boot && S.boot.voids) || []).find((x) => x.request_id === e.rid), st = v && VOID_STATE[v.state];
+  if (v && v.state !== "WITHDRAWN" && v.state !== "REJECTED") return `<p class="small" style="margin:8px 0 0"><span class="st ${st[2]}">🗑 ${esc(st[0])}</span> <span class="si">${esc(st[1])}</span>${v.by ? ` ${esc(v.by)} · ${esc(v.at_lk || "")}` : ""}</p>`;
+  return `${v && v.state === "REJECTED" ? `<p class="small" style="margin:8px 0 0"><span class="st ${st[2]}">${esc(st[0])}</span>${v.note ? ` “${esc(v.note)}”` : ""}</p>` : ""}
+    <a href="#void-${e.movement.id}"><button class="block secondary" style="margin-top:8px">🗑 ${me().role === "ADMIN" ? "Delete / මකන්න" : "Wrong? Ask to delete / වැරදියි, මකන්න ඉල්ලන්න"}</button></a>`;
+}
+function voidTitle(m) { return titleOf({ type: m.type, bill_no: m.bill_no, destination: m.dest }); }
+function voidBody(m) {
+  const to = m.type === "DISPATCH" ? m.dest_name || "Main Shop" : (LOC[m.to] || [m.to])[0];
+  return `<div class="row"><span><span class="pill ${m.type}">${esc(voidTitle(m)[0])}</span></span>${m.bill_no ? `<b style="flex:0 0 auto">🧾 ${esc(m.bill_no)}</b>` : ""}</div>
+    <div class="small">${esc(m.type === "PRODUCTION" ? LOC.BAKERY[0] : m.from_name || "")} → <b>${esc(to)}</b> · 👤 ${esc(m.user_name)} · ${esc((m.saved_at_lk || "").slice(0, 16))}</div>
+    ${m.items.map((i) => `<div style="display:flex;justify-content:space-between"><span>${esc(i.name_si)} / ${esc(i.name_en)}${i.batch_no ? ` <span class="small muted">${esc(i.batch_no)}</span>` : ""}</span><b>${num(i.qty)}</b></div>`).join("")}
+    ${m.note ? `<div class="small">📝 ${esc(m.note)}</div>` : ""}${m.receipt ? `<div class="small">✅ Received by ${esc(m.receipt.received_by_name)} – the receipt is deleted too / භාරගත් සටහනත් මැකෙනවා</div>` : ""}
+    ${m.status === "REVIEW" ? `<div class="small err">Needs review – not counted in stock</div>` : ""}`;
+}
+const voidShort = (pv) => pv.places.some((x) => x.after < 0);
+function voidPreview(pv) {
+  const sign = (n) => (n > 0 ? "+" : "−") + num(Math.abs(n));
+  return `<table style="margin-top:8px"><tr><th>Stock after deleting<span class="si">මැකුවාට පස්සේ තොගය</span></th><th class="n">Now</th><th class="n">+ / −</th><th class="n">After</th></tr>
+    ${pv.places.map((x) => `<tr><td>${pname(x)}<div class="small muted">${esc(x.loc_en)}</div></td><td class="n">${num(x.now)}</td><td class="n"><b>${sign(x.qty)}</b></td><td class="n ${x.after < 0 ? "err" : ""}"><b>${num(x.after)}</b></td></tr>`).join("")
+      || `<tr><td colspan="4">No change in stock / තොගයේ වෙනසක් නැහැ</td></tr>`}</table>
+    ${pv.bags.length ? `<p class="small">🛍 Bags back / බෑග් ආපසු: ${pv.bags.map((x) => `${esc(x.name_en)} <b>+${num(x.qty)}</b>`).join(", ")}</p>` : ""}
+    ${voidShort(pv) ? `<p class="err">Cannot delete yet: these pieces were already used by later bills. Delete those bills first, or choose them together.
+      <span class="si">තාම මකන්න බැහැ: මේ කෑලි පස්සේ දාපු බිල්පත් වලට ගිහින්. ඒ බිල්පත් කලින් මකන්න, නැත්නම් එකටම තෝරන්න.</span></p>` : ""}`;
+}
+async function viewVoid(preId) {
+  const adm = me().role === "ADMIN", t = todayLk(); preId = +preId || 0;
+  $app.innerHTML = `<a href="#home"><button class="secondary">← Back / ආපසු</button></a><h1>${bi(VOID)}</h1>
+    <p class="small">${adm ? "Choose the wrong entries. The stock goes back to where it was. The record stays below under Deleted.<span class=\"si\">වැරදි සටහන් තෝරන්න. තොගය තිබුණු තැනටම ආපසු යනවා. මැකූ ඒවා පහළ ලැයිස්තුවේ තියෙනවා.</span>"
+      : "Ask the Admin to delete your own wrong entry. The stock changes only after the Admin approves.<span class=\"si\">ඔබ වැරදියට දාපු සටහනක් මකන්න Adminගෙන් ඉල්ලන්න. Admin අනුමත කළාට පස්සේ විතරයි තොගය වෙනස් වෙන්නේ.</span>"}</p>
+    <div id="vWait"></div>
+    <div class="card"><div class="row"><div><label>From / සිට</label><input type="date" id="vf" value="${lkTime(Date.now() - 13 * 864e5).slice(0, 10)}" max="${t}"></div><div><label>To / දක්වා</label><input type="date" id="vt" value="${t}" max="${t}"></div></div></div>
+    <div id="vList"></div><div id="vCheck"></div><div id="vDone"></div>`;
+  const el = (id) => document.getElementById(id), picked = new Set();
+  if (!navigator.onLine) { el("vList").innerHTML = `<p class="err">Deleting needs internet. / මකන්න අන්තර්ජාලය අවශ්‍යයි.</p>`; return; }
+  let data = null, seq = 0;
+  const failed = (e) => toast(e.network ? "No internet – try again / අන්තර්ජාලය නැත" : e.message, "bad", 8000);
+  const done = async (msg) => { toast(msg, "ok", 5000); picked.clear(); el("vCheck").innerHTML = ""; preId = 0; await load(); refreshBoot().catch(() => {}); };
+  // two taps on the same button: the second one does it
+  const twice = (btn, text, act) => { btn.onclick = async () => {
+    if (!btn.dataset.sure) { btn.dataset.sure = "1"; btn.dataset.was = btn.innerHTML; btn.innerHTML = text; return; }
+    btn.disabled = true; try { await act(); } catch (e) { failed(e); if (btn.isConnected) { btn.disabled = false; delete btn.dataset.sure; btn.innerHTML = btn.dataset.was; } }
+  }; };
+  async function check() {
+    const box = el("vCheck"), ids = [...picked], my = ++seq;
+    if (!ids.length) { box.innerHTML = ""; return; }
+    box.innerHTML = `<div class="card">Checking… / පරීක්ෂා කරමින්…</div>`;
+    let pv; try { pv = await rpc("void_check", { movement_ids: ids }); } catch (e) { if (my === seq) { box.innerHTML = ""; failed(e); } return; }
+    if (my !== seq || !el("vCheck")) return;
+    box.innerHTML = `<div class="card" style="border:2px solid var(--bad)"><b>${ids.length} chosen / තෝරපු ${ids.length}</b>${voidPreview(pv)}
+      ${voidShort(pv) ? "" : `<label>Why? / හේතුව *</label><input id="vWhy" maxlength="300" placeholder="e.g. Trial / අත්හදා බැලීම"><button class="danger block" id="vDel">🗑 Delete and put the stock back / මකලා තොගය ආපසු දාන්න</button>`}</div>`;
+    const b = el("vDel"); if (!b) return;
+    twice(b, "Tap again to delete / මකන්න නැවත ඔබන්න", async () => {
+      const why = el("vWhy").value.trim();
+      if (!why) { el("vWhy").focus(); throw new Error("Write the reason / හේතුව ලියන්න"); }
+      const r = await rpc("void_decide", { movement_ids: ids, action: "DELETE", reason: why });
+      await done(`Deleted ✓ ${r.deleted || ids.length} – stock went back / මැකුවා, තොගය ආපසු ගියා`);
+    });
+  }
+  function draw() {
+    el("vWait").innerHTML = data.waiting.length ? `<div class="card" style="border-left:6px solid ${adm ? "var(--bad)" : "#d89b1d"}"><h2 style="margin-top:0">${adm ? "Waiting for your approval" : "Waiting for the Admin"} (${data.waiting.length})<span class="si">${adm ? "ඔබේ අනුමැතිය බලාපොරොත්තුවෙන්" : "Admin අනුමත කරනකම්"}</span></h2>
+      ${data.waiting.map((m) => `<div class="card" data-w="${m.id}">${voidBody(m)}<p style="margin:8px 0 0">❗ <b>${esc(m.void.reason)}</b><br><span class="small muted">${esc(m.void.asked_by)} · ${esc((m.void.asked_at_lk || "").slice(0, 16))}</span></p>
+        ${adm ? `${voidPreview(m.preview)}<input data-note maxlength="300" placeholder="Admin note (optional) / සටහන" style="margin:8px 0">
+          <div class="row">${voidShort(m.preview) ? "" : `<button class="danger" data-ok>Approve – delete / අනුමතයි, මකන්න</button>`}<button class="secondary" data-no>Do not delete / මකන්න එපා</button></div>`
+        : `<button class="secondary block" data-back>Take the request back / ඉල්ලීම අයින් කරන්න</button>`}</div>`).join("")}</div>` : "";
+    el("vWait").querySelectorAll("[data-w]").forEach((c) => {
+      const id = +c.dataset.w, note = () => (c.querySelector("[data-note]") || {}).value || "", on = (q, text, f) => { const b = c.querySelector(q); if (b) twice(b, text, f); };
+      on("[data-ok]", "Tap again to delete / නැවත ඔබන්න", async () => { await rpc("void_decide", { movement_ids: [id], action: "DELETE", reason: note() }); await done("Approved ✓ – stock went back / තොගය ආපසු ගියා"); });
+      on("[data-no]", "Tap again / නැවත ඔබන්න", async () => { await rpc("void_decide", { movement_ids: [id], action: "REJECT", reason: note() }); await done("Kept – nothing changed / වෙනසක් නැහැ"); });
+      on("[data-back]", "Tap again / නැවත ඔබන්න", async () => { await rpc("void_ask", { movement_id: id, withdraw: true }); await done("Request taken back / ඉල්ලීම අයින් කළා"); });
+    });
+    const row = (m) => adm ? `<label class="card entry" style="display:flex;gap:12px;align-items:flex-start;font-weight:400"><input type="checkbox" data-pick="${m.id}" ${picked.has(m.id) ? "checked" : ""} style="width:28px;height:28px;min-height:28px;flex:0 0 28px;margin:2px 0 0"><span style="flex:1;min-width:0">${voidBody(m)}</span></label>`
+      : `<div class="card entry" data-e="${m.id}">${voidBody(m)}${m.void && m.void.state === "REJECTED" ? `<p class="small err">Admin refused / ප්‍රතික්ෂේප කළා${m.void.note ? `: “${esc(m.void.note)}”` : ""}</p>` : ""}<button class="secondary block" data-ask style="margin-top:8px">🗑 Ask to delete / මකන්න ඉල්ලන්න</button></div>`;
+    el("vList").innerHTML = `<div class="row"><h2>${adm ? "Entries" : "Your entries"} (${data.entries.length})<span class="si">සටහන්</span></h2>${adm && data.entries.length > 1 ? `<button class="secondary" id="vAll" style="flex:0 0 auto">${picked.size ? "Clear / අයින් කරන්න" : "Choose all / ඔක්කොම"}</button>` : ""}</div>
+      ${data.entries.map(row).join("") || `<p class="muted">Nothing here. / මුකුත් නැහැ.</p>`}`;
+    el("vList").querySelectorAll("[data-pick]").forEach((c) => (c.onchange = () => { c.checked ? picked.add(+c.dataset.pick) : picked.delete(+c.dataset.pick); const all = el("vAll"); if (all) all.textContent = picked.size ? "Clear / අයින් කරන්න" : "Choose all / ඔක්කොම"; check(); }));
+    if (el("vAll")) el("vAll").onclick = () => { if (picked.size) picked.clear(); else data.entries.slice(0, 100).forEach((m) => picked.add(m.id)); draw(); check(); };
+    el("vList").querySelectorAll("[data-ask]").forEach((b) => (b.onclick = () => {
+      const c = b.closest("[data-e]"); b.remove();
+      c.insertAdjacentHTML("beforeend", `<label>Why is it wrong? / වැරදි මොකක්ද? *</label><input maxlength="300" data-why><button class="block" data-send>Send to the Admin / Admin ට යවන්න</button>`);
+      const why = c.querySelector("[data-why]"), send = c.querySelector("[data-send]"); why.focus();
+      send.onclick = async () => {
+        if (!why.value.trim()) { toast("Write why it is wrong / හේතුව ලියන්න", "bad"); why.focus(); return; }
+        send.disabled = true;
+        try { await rpc("void_ask", { movement_id: +c.dataset.e, reason: why.value }); await done("Sent to the Admin ✓ / Admin ට යැව්වා"); } catch (e) { failed(e); send.disabled = false; }
+      };
+    }));
+    el("vDone").innerHTML = data.deleted.length ? `<h2>Deleted (${data.deleted.length})<span class="si">මැකූ ඒවා</span></h2>${data.deleted.map((m) => `<div class="card entry" style="opacity:.8">${voidBody(m)}
+      <p class="small" style="margin:8px 0 0">🗑 <b>${esc(m.void.reason)}</b><br>${m.void.asked_by !== m.void.by ? `Asked by ${esc(m.void.asked_by)} · ` : ""}Deleted by <b>${esc(m.void.by)}</b> · ${esc((m.void.at_lk || "").slice(0, 16))}${m.void.note && m.void.note !== m.void.reason ? `<br>“${esc(m.void.note)}”` : ""}</p></div>`).join("")}` : "";
+  }
+  async function load() {
+    const my = ++seq; if (!data) el("vList").innerHTML = "Loading…";
+    try {
+      const r = await rpc("void_list", { from: el("vf").value, to: el("vt").value, id: preId || undefined });
+      if (my !== seq || !el("vList")) return; data = r;
+    } catch (e) { if (el("vList") && !data) el("vList").innerHTML = `<p class="err">${esc(e.network ? "No internet / අන්තර්ජාලය නැත" : e.message)}</p>`; else failed(e); return; }
+    [...picked].forEach((id) => { if (!data.entries.some((m) => m.id === id)) picked.delete(id); });
+    if (preId && adm && data.entries.some((m) => m.id === preId)) picked.add(preId);
+    draw(); if (picked.size) { await check(); if (preId && el("vCheck")) el("vCheck").scrollIntoView({ block: "center" }); }
+    if (preId && !adm) { const c = el("vList").querySelector(`[data-e="${preId}"]`); if (c) { c.querySelector("[data-ask]").click(); c.scrollIntoView({ block: "center" }); } }
+  }
+  el("vf").onchange = el("vt").onchange = () => { picked.clear(); el("vCheck").innerHTML = ""; preId = 0; load(); };
+  load();
 }
 
 // ================================================================ rack tokens (2 x 2 in, 3 columns, 1 cm gap, 12 per A4)
@@ -1545,7 +1661,8 @@ async function adminBills() {
           <span>Confirmed at</span><b>${esc(rc.saved_at_lk)} (Sri Lanka)</b>
           ${rc.note ? `<span>Note</span><b>${esc(rc.note)}</b>` : ""}</div></div>` : `<p class="muted">Not confirmed yet. / තවම තහවුරු කර නැත.</p>`}
       ${m.dispatch_state === "CLOSED" ? `<p class="small">Difference settled by ${esc(m.resolved_by_name || "")} · ${esc(m.resolved_at_lk || "")} ${m.resolve_note ? "– " + esc(m.resolve_note) : ""}</p>` : ""}
-      <div class="row"><button id="bPrint">🖨 Print / PDF</button><button class="secondary" id="bClose">Close</button></div></div>`;
+      <div class="row"><button id="bPrint">🖨 Print / PDF</button><button class="secondary" id="bClose">Close</button></div>
+      ${m.status === "CANCELLED" ? (m.resolve_note ? `<p class="small">🗑 ${esc(m.resolve_note)} · ${esc(m.resolved_by_name || "")} · ${esc(m.resolved_at_lk || "")}</p>` : "") : `<a href="#void-${m.id}"><button class="danger block" style="margin-top:10px">🗑 Delete this bill / මේ බිල්පත මකන්න</button></a>`}</div>`;
     document.getElementById("bPrint").onclick = () => printDeliveryNote(noteFromServer(m));
     document.getElementById("bClose").onclick = () => (box.innerHTML = "");
     box.scrollIntoView({ behavior: "smooth" });
@@ -1699,7 +1816,7 @@ function mvRow(m) {
     <td class="small">${esc(LOC[m.from][0])}</td><td class="small">${esc(LOC[m.to][0])}</td>
     <td class="small">${esc(m.user_name)}</td><td class="small">${m.bill_no ? `🧾 <b>${esc(m.bill_no)}</b><br>` : ""}${m.received_by_name ? `✍ Received by ${esc(m.received_by_name)}<br>` : ""}${esc(m.note)}
       ${m.type === "DISPATCH" ? `<br><button class="secondary" style="min-height:40px;padding:4px 10px" data-print="${m.id}">🖨 Note</button>` : ""}</td>
-    <td class="small"><span class="st ${m.status === "POSTED" ? "synced" : m.status === "REVIEW" ? "review" : "cancelled"}">${esc(m.status)}</span></td></tr>`;
+    <td class="small"><span class="st ${m.status === "POSTED" ? "synced" : m.status === "REVIEW" ? "review" : "cancelled"}">${esc(m.status)}</span>${m.status === "CANCELLED" && m.resolve_note ? `<br>${esc(m.resolve_note)}<br>${esc(m.resolved_by_name || "")}` : ""}</td></tr>`;
 }
 async function adminReport() {
   const pane = document.getElementById("pane"); const t = todayLk();
