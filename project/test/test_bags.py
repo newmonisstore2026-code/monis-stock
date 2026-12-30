@@ -102,7 +102,7 @@ async def ui_tests():
         await sctx.set_offline(False); await sp.click("#bagSave"); await sp.wait_for_selector("#bagForm form", state="detached"); check("Same add works when back online", qty() == 15010)
         async def make(n):
             await sp.goto(BASE + "#home"); await sp.goto(BASE + "#move-PRODUCTION"); await sp.wait_for_selector("#pick")
-            await sp.select_option("#pick", "NM1001"); await sp.fill("#bBatch", "B1"); await sp.fill("#bExp", "2099-01-01"); await sp.fill("#qty", str(n)); await sp.click("#add"); await sp.click("#save")
+            await sp.select_option("#pick", "NM1001"); await sp.fill("#bBatch", "B1"); await sp.fill("#bExp", "2099-01-01"); await sp.fill("#qty", str(n)); await sp.fill("#bPack", "0"); await sp.fill("#bBy", "Kamal"); await sp.click("#add"); await sp.click("#save")
         await sctx.set_offline(True); await make(13500); t = await sp.inner_text("#confirm")
         check("Confirm box shows bags used and left", "13,500" in t and "1,510" in t, t); await sp.screenshot(path=f"{HERE}/screens/52_confirm.png")
         await sp.click("#save"); await sp.wait_for_selector("#lastEntry .entry"); check("Offline production: bags not yet taken", qty() == 15010)

@@ -61,6 +61,7 @@ async def scan_add(page, code, qty):
     await page.fill("#qty", str(qty))
     if await page.locator("#bBatch").count():  # v2.5: Mini Store bill needs batch, dates and rack size
         await page.fill("#bBatch", "B-" + code); await page.fill("#bExp", "2099-12-31")
+        if await page.locator("#bPack").count(): await page.fill("#bPack", "1"); await page.fill("#bBy", "Kamal")
         if await page.locator("#bRack").count():
             await page.fill("#bRack", "50")
     await page.click("#add")

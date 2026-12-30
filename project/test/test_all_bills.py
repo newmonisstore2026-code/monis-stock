@@ -33,7 +33,7 @@ def db_tests(adm, st, mgr, cas):
         mv(st, "PRODUCTION", [{"barcode": bc, "qty": 200}])
 
     pid = {p["barcode"]: p["id"] for p in call(st, "app_bootstrap")[1]["products"]}
-    bt = [{"product_id": pid["NM1001"], "batch_no": "fb-1212", "mfd": "2026-12-12", "exp": "2026-12-15", "rack_size": 50},
+    bt = [{"product_id": pid["NM1001"], "batch_no": "fb-1212", "mfd": "2026-12-12", "exp": "2099-12-15", "rack_size": 50},
           {"product_id": pid["NM1002"], "batch_no": "SB-1212", "mfd": "2026-12-12", "exp": "2026-12-14", "rack_size": 25}]
     ok, r = mv(st, "TRANSFER", [{"barcode": "NM1001", "qty": 50}, {"barcode": "NM1002", "qty": 40}], bill_no="MS261212-ZZZZ", batches=bt[:1])
     check("Mini Store bill refused when an item has no batch details", not ok and "every item" in r, r)
@@ -46,7 +46,7 @@ def db_tests(adm, st, mgr, cas):
           and stock("MINI", "NM1001") == 50 and stock("PRODUCTION", "NM1001") == 150, r if not ok else "")
     it = {i["barcode"]: i for i in r["movement"]["items"]} if ok else {}
     check("Bill keeps batch no, MFD, EXP and rack size for each item",
-          ok and it["NM1001"]["batch_no"] == "FB-1212" and it["NM1001"]["exp"] == "2026-12-15" and it["NM1002"]["rack_size"] == 25, it)
+          ok and it["NM1001"]["batch_no"] == "FB-1212" and it["NM1001"]["exp"] == "2099-12-15" and it["NM1002"]["rack_size"] == 25, it)
     rs = {p["barcode"]: p["rack_size"] for p in call(st, "app_bootstrap")[1]["products"]}
     check("App remembers rack size per item (50 / 25)", rs["NM1001"] == 50 and rs["NM1002"] == 25, rs)
     ok, r = mv(st, "TRANSFER", [{"barcode": "NM1001", "qty": 1}], bill_no="MS261212-AAAA", batches=bt[:1])
@@ -132,12 +132,12 @@ async def ui_tests(wel, pan):
         await sp.fill("#code", "NM1003"); await sp.press("#code", "Enter")
         await sp.fill("#qty", "25"); await sp.click("#add")
         check("Batch number is required", "batch number" in await sp.inner_text("#qerr"))
-        await sp.fill("#bBatch", "lt-1212"); await sp.fill("#bExp", "2026-12-19"); await sp.fill("#bRack", "10"); await sp.click("#add")
+        await sp.fill("#bBatch", "lt-1212"); await sp.fill("#bExp", "2099-12-19"); await sp.fill("#bRack", "10"); await sp.click("#add")
         await sp.fill("#code", "NM1001"); await sp.press("#code", "Enter")
         check("Rack size already filled in from last time (50)", await sp.input_value("#bRack") == "50")
-        await sp.fill("#bBatch", "FB-1212B"); await sp.fill("#bExp", "2026-12-11"); await sp.fill("#qty", "120"); await sp.click("#add")
+        await sp.fill("#bBatch", "FB-1212B"); await sp.fill("#bExp", "2026-12-01"); await sp.fill("#qty", "120"); await sp.click("#add")
         check("Expiry before MFD refused on the phone", "before" in await sp.inner_text("#qerr"))
-        await sp.fill("#bExp", "2026-12-15"); await sp.click("#add")
+        await sp.fill("#bExp", "2099-12-15"); await sp.click("#add")
         ln = await sp.inner_text("#lines")
         check("Line shows racks: 120 at 50 = 50 + 50 + 20", "50 + 50 + 20" in ln and "10 + 10 + 5" in ln, ln)
         await sp.click("#save"); await sp.click("#save"); await sp.wait_for_selector("#lastEntry .entry")
@@ -147,7 +147,7 @@ async def ui_tests(wel, pan):
         await sp.click("#lastEntry [data-act=print]")
         pa = await sp.inner_text("#printArea")
         check("Mini Store bill prints with title, barcode, batch, dates, signatures",
-              m and m.group(0) in pa and "MINI STORE TRANSFER BILL" in pa and "Sent by" in pa and "LT-1212" in pa and "2026-12-19" in pa
+              m and m.group(0) in pa and "MINI STORE TRANSFER BILL" in pa and "Sent by" in pa and "LT-1212" in pa and "2099-12-19" in pa
               and await sp.locator("#printArea .dn-bill svg rect").count() > 20)
         toks = await sp.locator("#printArea .tk").all_inner_texts()
         check("6 rack tokens printed (3 + 3) and quantities add up to the bill",

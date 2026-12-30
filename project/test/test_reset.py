@@ -70,7 +70,7 @@ async def ui_tests():
         # an entry left pending on the storekeeper's phone (offline) before the reset
         await sctx.set_offline(True)
         await sp.goto(BASE + "#move-PRODUCTION"); await sp.wait_for_selector("#pick")
-        await sp.select_option("#pick", "NM1002"); await sp.fill("#bBatch", "OLD"); await sp.fill("#bExp", "2099-01-01"); await sp.fill("#qty", "9"); await sp.click("#add")
+        await sp.select_option("#pick", "NM1002"); await sp.fill("#bBatch", "OLD"); await sp.fill("#bExp", "2099-01-01"); await sp.fill("#qty", "9"); await sp.fill("#bPack", "3"); await sp.fill("#bBy", "Kamal"); await sp.click("#add")
         await sp.click("#save"); await sp.click("#save"); await sp.wait_for_selector("#lastEntry .entry")
         check("Storekeeper has a pending entry on the phone", "Pending" in await sp.inner_text("#lastEntry .entry"))
 
